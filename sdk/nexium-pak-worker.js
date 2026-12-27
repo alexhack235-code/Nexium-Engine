@@ -1,21 +1,35 @@
 /**
  * Nexium Engine Web-Game `.nxpak` Streaming & WASM LZ4 Worker (`sdk/nexium-pak-worker.js`)
  * Runs completely off the main render thread:
- *   1. Reads NXPK header + TOC over HTTP `Range` requests.
- *   2. Fetches individual compressed chunks by exact byte range.
- *   3. Decompresses LZ4 blocks inside `nexium_physics.wasm` (`nex_lz4_decompress_block`)
- *      with zero JS GC churn, falling back to pure-JS LZ4 for >4 MiB chunks.
- *   4. Verifies 64-bit FNV-1a integrity and transfers `ArrayBuffer` / `ImageBitmap` zero-copy.
+ *   1. Reads NXPK header + TOC over HTTP `Range` requests (or reuses shared manifest).
+ *   2. Streams `lz4` blocks and `lz4c` (64 KiB chunked) assets by exact byte range.
+ *   3. Decompresses LZ4 blocks inside `nexium_physics[_simd].wasm` (`nex_lz4_decompress_block`)
+ *      with zero JS GC churn, falling back to pure-JS LZ4 only when needed.
+ *   4. Supports per-request `AbortController` cancellation, 64-bit FNV-1a verification,
+ *      and zero-copy `ArrayBuffer` / `ImageBitmap` transfers.
  */
 
 const NXPK_HEADER_LEN = 28;
 const textDecoder = new TextDecoder();
 
 let _wasmExports = null;
+let _wasmSimdActive = false;
 let _wasmInitPromise = null;
 let _pakUrl = '';
 let _manifest = null; // Map<string, EntryMeta>
 let _entriesList = [];
+
+const _inFlightControllers = new Map();
+const _abortedIds = new Set();
+
+function makeAbortError() {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Request aborted', 'AbortError');
+  }
+  const err = new Error('Request aborted');
+  err.name = 'AbortError';
+  return err;
+}
 
 function fnv1a64Hex(bytes) {
   let h = 0xcbf29ce484222325n;
@@ -80,34 +94,56 @@ function jsLz4DecompressBlock(src, expectedRawLen) {
   return dst;
 }
 
-async function ensureWasm(wasmUrl) {
+async function tryInstantiateWasm(url) {
+  if (!url) return null;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(buf, {});
+    const ex = instance?.exports || null;
+    if (ex && typeof ex.nex_lz4_decompress_block === 'function') {
+      return ex;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function ensureWasm(wasmUrl, simdWasmUrl = '') {
   if (_wasmExports) return _wasmExports;
-  if (!wasmUrl) return null;
+  if (!wasmUrl && !simdWasmUrl) return null;
   if (_wasmInitPromise) return _wasmInitPromise;
 
   _wasmInitPromise = (async () => {
-    try {
-      const res = await fetch(wasmUrl);
-      if (!res.ok) return null;
-      const buf = await res.arrayBuffer();
-      const { instance } = await WebAssembly.instantiate(buf, {});
-      const ex = instance?.exports || null;
-      if (ex && typeof ex.nex_lz4_decompress_block === 'function') {
-        _wasmExports = ex;
-        return ex;
+    if (simdWasmUrl) {
+      const simdEx = await tryInstantiateWasm(simdWasmUrl);
+      if (simdEx) {
+        _wasmExports = simdEx;
+        _wasmSimdActive = true;
+        return simdEx;
       }
-      return null;
-    } catch (_) {
-      return null;
     }
+    if (wasmUrl) {
+      const scalarEx = await tryInstantiateWasm(wasmUrl);
+      if (scalarEx) {
+        _wasmExports = scalarEx;
+        _wasmSimdActive = false;
+        return scalarEx;
+      }
+    }
+    return null;
   })();
 
   return _wasmInitPromise;
 }
 
-async function fetchRange(url, start, endInclusive) {
+async function fetchRange(url, start, endInclusive, signal) {
+  if (signal?.aborted) throw makeAbortError();
   const res = await fetch(url, {
     headers: { Range: `bytes=${start}-${endInclusive}` },
+    signal,
   });
   if (!res.ok && res.status !== 206) {
     throw new Error(`HTTP ${res.status} fetching range ${start}-${endInclusive}`);
@@ -130,7 +166,8 @@ function parseManifest(tocBytes) {
     if (pos + plen + 66 > tocBytes.length) break;
     const path = textDecoder.decode(tocBytes.subarray(pos, pos + plen));
     pos += plen;
-    const codec = tocBytes[pos] === 1 ? 'lz4' : 'raw';
+    const codecByte = tocBytes[pos];
+    const codec = codecByte === 1 ? 'lz4' : (codecByte === 2 ? 'lz4c' : 'raw');
     pos += 2;
     const rawSize = readU64Le(view, pos);
     const packedSize = readU64Le(view, pos + 8);
@@ -175,14 +212,67 @@ function decompressWithWasmOrJs(packedBytes, codec, rawSize) {
   return jsLz4DecompressBlock(packedBytes, rawSize);
 }
 
+async function fetchLz4ChunkedEntry(meta, signal) {
+  if (meta.rawSize === 0) return new Uint8Array(0);
+  const hdr = await fetchRange(_pakUrl, meta.offset, meta.offset + 7, signal);
+  if (hdr.length < 8) {
+    throw new Error(`Truncated lz4c header for ${meta.path}`);
+  }
+  const hdv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+  const chunkCount = hdv.getUint32(4, true);
+  const tableBytesLen = chunkCount * 8;
+  const tableBytes = chunkCount > 0
+    ? await fetchRange(_pakUrl, meta.offset + 8, meta.offset + 8 + tableBytesLen - 1, signal)
+    : new Uint8Array(0);
+  const tdv = new DataView(tableBytes.buffer, tableBytes.byteOffset, tableBytes.byteLength);
+
+  const out = new Uint8Array(meta.rawSize);
+  let srcCursor = meta.offset + 8 + tableBytesLen;
+  let dstCursor = 0;
+
+  for (let idx = 0; idx < chunkCount; idx++) {
+    if (signal?.aborted) throw makeAbortError();
+    const rawLen = tdv.getUint32(idx * 8, true);
+    const packedLen = tdv.getUint32(idx * 8 + 4, true);
+    if (packedLen === 0 && rawLen === 0) continue;
+
+    const chunkPacked = await fetchRange(_pakUrl, srcCursor, srcCursor + packedLen - 1, signal);
+    srcCursor += packedLen;
+
+    if (packedLen === rawLen) {
+      out.set(chunkPacked, dstCursor);
+    } else {
+      const dec = decompressWithWasmOrJs(chunkPacked, 'lz4', rawLen);
+      out.set(dec, dstCursor);
+    }
+    dstCursor += rawLen;
+  }
+
+  if (dstCursor !== meta.rawSize) {
+    throw new Error(`lz4c size mismatch on ${meta.path}: got ${dstCursor}, expected ${meta.rawSize}`);
+  }
+  return out;
+}
+
 self.addEventListener('message', async (ev) => {
   const msg = ev.data || {};
   const { id, type } = msg;
+
+  if (type === 'abort') {
+    const targetId = msg.targetId;
+    _abortedIds.add(targetId);
+    const ctrl = _inFlightControllers.get(targetId);
+    if (ctrl) {
+      ctrl.abort();
+    }
+    return;
+  }
+
   try {
     if (type === 'init') {
       _pakUrl = String(msg.pakUrl || '');
       if (!_pakUrl) throw new Error('Missing pakUrl');
-      await ensureWasm(msg.wasmUrl || '');
+      await ensureWasm(msg.wasmUrl || '', msg.simdWasmUrl || '');
 
       const hdr = await fetchRange(_pakUrl, 0, NXPK_HEADER_LEN - 1);
       if (
@@ -203,6 +293,27 @@ self.addEventListener('message', async (ev) => {
         id,
         ok: true,
         wasmActive: Boolean(_wasmExports),
+        simdActive: _wasmSimdActive,
+        entries: _entriesList,
+      });
+      return;
+    }
+
+    if (type === 'initWithManifest') {
+      _pakUrl = String(msg.pakUrl || '');
+      if (!_pakUrl) throw new Error('Missing pakUrl');
+      await ensureWasm(msg.wasmUrl || '', msg.simdWasmUrl || '');
+      const entries = Array.isArray(msg.entries) ? msg.entries : [];
+      _manifest = new Map();
+      _entriesList = entries;
+      for (let i = 0; i < entries.length; i++) {
+        _manifest.set(entries[i].path, entries[i]);
+      }
+      self.postMessage({
+        id,
+        ok: true,
+        wasmActive: Boolean(_wasmExports),
+        simdActive: _wasmSimdActive,
         entries: _entriesList,
       });
       return;
@@ -210,32 +321,57 @@ self.addEventListener('message', async (ev) => {
 
     if (type === 'fetch') {
       if (!_manifest) throw new Error('Pak not initialized');
-      const cleanPath = String(msg.entryPath || '').replace(/^\/+/, '');
-      const meta = _manifest.get(cleanPath);
-      if (!meta) throw new Error(`Entry not found: ${cleanPath}`);
-
-      const packed = meta.packedSize > 0
-        ? await fetchRange(_pakUrl, meta.offset, meta.offset + meta.packedSize - 1)
-        : new Uint8Array(0);
-      const rawBytes = decompressWithWasmOrJs(packed, meta.codec, meta.rawSize);
-      if (msg.verifyHash !== false && fnv1a64Hex(rawBytes) !== meta.fnv1a64) {
-        throw new Error(`FNV-1a hash mismatch on ${cleanPath}`);
+      if (_abortedIds.has(id)) {
+        _abortedIds.delete(id);
+        throw makeAbortError();
       }
+      const controller = new AbortController();
+      _inFlightControllers.set(id, controller);
 
-      if (msg.asImageBitmap && typeof createImageBitmap === 'function') {
-        const mime = String(msg.mime || 'image/png');
-        const blob = new Blob([rawBytes], { type: mime });
-        const bitmap = await createImageBitmap(blob);
-        self.postMessage({ id, ok: true, bitmap, rawSize: rawBytes.length }, [bitmap]);
+      try {
+        const cleanPath = String(msg.entryPath || '').replace(/^\/+/, '');
+        const meta = _manifest.get(cleanPath);
+        if (!meta) throw new Error(`Entry not found: ${cleanPath}`);
+
+        let rawBytes;
+        if (meta.codec === 'lz4c') {
+          rawBytes = await fetchLz4ChunkedEntry(meta, controller.signal);
+        } else {
+          const packed = meta.packedSize > 0
+            ? await fetchRange(_pakUrl, meta.offset, meta.offset + meta.packedSize - 1, controller.signal)
+            : new Uint8Array(0);
+          if (controller.signal.aborted) throw makeAbortError();
+          rawBytes = decompressWithWasmOrJs(packed, meta.codec, meta.rawSize);
+        }
+
+        if (controller.signal.aborted) throw makeAbortError();
+        if (msg.verifyHash !== false && fnv1a64Hex(rawBytes) !== meta.fnv1a64) {
+          throw new Error(`FNV-1a hash mismatch on ${cleanPath}`);
+        }
+
+        if (msg.asImageBitmap && typeof createImageBitmap === 'function') {
+          const mime = String(msg.mime || 'image/png');
+          const blob = new Blob([rawBytes], { type: mime });
+          const bitmap = await createImageBitmap(blob);
+          self.postMessage({ id, ok: true, bitmap, rawSize: rawBytes.length }, [bitmap]);
+          return;
+        }
+
+        self.postMessage({ id, ok: true, buffer: rawBytes.buffer, rawSize: rawBytes.length }, [rawBytes.buffer]);
         return;
+      } finally {
+        _inFlightControllers.delete(id);
+        _abortedIds.delete(id);
       }
-
-      self.postMessage({ id, ok: true, buffer: rawBytes.buffer }, [rawBytes.buffer]);
-      return;
     }
 
     throw new Error(`Unknown worker command: ${type}`);
   } catch (err) {
-    self.postMessage({ id, ok: false, error: err?.message || String(err) });
+    self.postMessage({
+      id,
+      ok: false,
+      aborted: err?.name === 'AbortError',
+      error: err?.message || String(err),
+    });
   }
 });

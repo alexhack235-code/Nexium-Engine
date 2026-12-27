@@ -144,4 +144,41 @@ mod tests {
         assert!(low_unplugged.cool_charge_mode);
         assert!(!low_unplugged.allow_maintenance);
     }
+
+    #[test]
+    fn test_range_parser_and_pak_cache_lru_eviction() {
+        assert_eq!(desktop_host::parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(desktop_host::parse_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(desktop_host::parse_byte_range("bytes=-5", 100), Some((95, 99)));
+        assert_eq!(desktop_host::parse_byte_range("bytes=200-250", 100), None);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_vault = std::env::temp_dir().join(format!(
+            "nexium_lru_test_{}_{}",
+            std::process::id(),
+            now_ms
+        ));
+        let pak_cache = temp_vault.join("pak_cache");
+        std::fs::create_dir_all(&pak_cache).unwrap();
+
+        let p1 = pak_cache.join("a.bin");
+        let p2 = pak_cache.join("b.bin");
+        let p3 = pak_cache.join("c.bin");
+        std::fs::write(&p1, vec![1u8; 300]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&p2, vec![2u8; 300]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&p3, vec![3u8; 300]).unwrap();
+
+        let dir_str = temp_vault.to_string_lossy().to_string();
+        let remaining = desktop_host::enforce_pak_cache_budget(&dir_str, 650);
+        assert!(remaining <= 650, "remaining={}", remaining);
+        assert!(!p1.exists(), "oldest cache entry should be evicted");
+        assert!(p2.exists() && p3.exists(), "newer entries should remain");
+
+        let _ = std::fs::remove_dir_all(&temp_vault);
+    }
 }

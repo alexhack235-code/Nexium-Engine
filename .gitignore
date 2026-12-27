@@ -13,6 +13,7 @@ dist-desktop/
 *.a
 *.wasm
 !public/wasm/nexium_physics.wasm
+!public/wasm/nexium_physics_simd.wasm
 
 # Environment & secrets
 .env

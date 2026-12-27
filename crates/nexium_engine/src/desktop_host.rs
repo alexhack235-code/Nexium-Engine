@@ -191,6 +191,46 @@ fn pak_cache_path(vault_dir: &str, rel_pak: &str, entry_path: &str, sha256_raw: 
         .join(format!("{}.bin", pak::hex_prefix(&digest, 16)))
 }
 
+const DEFAULT_PAK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bounded LRU-style sweep over `<vault_dir>/pak_cache/*.bin`, evicting oldest files first
+/// whenever cached bytes exceed `max_bytes`. Returns count of evicted files.
+pub fn enforce_pak_cache_budget(vault_dir: &str, max_bytes: u64) -> usize {
+    let dir = Path::new(vault_dir).join("pak_cache");
+    let Ok(entries) = fs::read_dir(&dir) else { return 0; };
+    let mut records: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+
+    for item in entries.flatten() {
+        let p = item.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(meta) = item.metadata() {
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            records.push((p, len, modified));
+        }
+    }
+
+    if total <= max_bytes {
+        return 0;
+    }
+    records.sort_by_key(|r| r.2);
+    let mut removed = 0usize;
+    for (p, len, _) in records {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn sanitize_rel_path(url_path: &str) -> Option<PathBuf> {
     let raw = url_path.split('?').next().unwrap_or("/");
     let trimmed = if raw == "/" { "index.html" } else { raw.trim_start_matches('/') };
@@ -358,6 +398,7 @@ fn send_response(
     content_type: &str,
     body: &[u8],
     cors_origin: Option<&str>,
+    keep_alive: bool,
 ) {
     let cors_hdr = if let Some(origin) = cors_origin {
         format!(
@@ -367,12 +408,18 @@ fn send_response(
     } else {
         "Vary: Origin\r\n".to_string()
     };
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=3, max=64"
+    } else {
+        "Connection: close"
+    };
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n{}\r\n\r\n",
         status,
         content_type,
         body.len(),
-        cors_hdr
+        cors_hdr,
+        conn_hdr
     );
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
@@ -386,6 +433,7 @@ fn send_range_response(
     end: u64,
     total_len: u64,
     cors_origin: Option<&str>,
+    keep_alive: bool,
 ) {
     let cors_hdr = if let Some(origin) = cors_origin {
         format!(
@@ -395,14 +443,20 @@ fn send_range_response(
     } else {
         "Vary: Origin\r\n".to_string()
     };
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=3, max=64"
+    } else {
+        "Connection: close"
+    };
     let hdr = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n{}\r\n\r\n",
         content_type,
         slice.len(),
         start,
         end,
         total_len,
-        cors_hdr
+        cors_hdr,
+        conn_hdr
     );
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(slice);
@@ -669,273 +723,318 @@ fn handle_client(
     cached_neon: bool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut buf = Vec::with_capacity(8192);
+    let _ = stream.set_nodelay(true);
+    let mut carry_buf: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    let mut header_end = None;
-    loop {
-        match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    break;
-                }
-                if buf.len() > 131072 {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
 
-    let Some(hdr_end) = header_end else { return; };
-    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
-    let mut lines = hdr_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let full_url = parts.next().unwrap_or("/");
-    let path_only = full_url.split('?').next().unwrap_or("/");
-
-    let mut content_len = 0usize;
-    let mut req_origin: Option<String> = None;
-    let mut req_token: Option<String> = None;
-    let mut req_range: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(1024 * 1024);
-            } else if k.eq_ignore_ascii_case("Origin") {
-                req_origin = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("X-Nex-Native-Token") {
-                req_token = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("Range") {
-                req_range = Some(v.trim().to_string());
-            }
-        }
-    }
-
-    let allowed_origin = req_origin
-        .as_deref()
-        .filter(|o| is_allowed_origin(manifest, o, bound_port));
-
-    if method == "OPTIONS" {
-        if req_origin.is_some() && allowed_origin.is_none() {
-            send_response(&mut stream, "403 Forbidden", "text/plain", b"CORS Forbidden", None);
-            return;
-        }
-        send_response(&mut stream, "204 No Content", "text/plain", b"", allowed_origin);
-        return;
-    }
-
-    let mut body_bytes = buf[hdr_end..].to_vec();
-    while body_bytes.len() < content_len {
-        let mut chunk = [0u8; 4096];
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
-        }
-    }
-
-    if path_only.starts_with("/__nex_native/") {
-        if req_origin.is_some() && allowed_origin.is_none() {
-            send_response(
-                &mut stream,
-                "403 Forbidden",
-                "application/json; charset=utf-8",
-                b"{\"error\":\"Disallowed origin\"}",
-                None,
-            );
-            return;
-        }
-        let provided = req_token.as_deref().unwrap_or("");
-        if !ct_eq(provided, native_token) {
-            send_response(
-                &mut stream,
-                "401 Unauthorized",
-                "application/json; charset=utf-8",
-                b"{\"error\":\"Missing or invalid X-Nex-Native-Token\"}",
-                allowed_origin,
-            );
-            return;
-        }
-        let body_str = String::from_utf8_lossy(&body_bytes);
-        if path_only == "/__nex_native/pak/manifest" {
-            let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
-                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin);
-                return;
-            };
-            let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
-                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin);
-                return;
-            };
-            let disk_pak = dist_dir.join(rel_pak);
-            match pak::read_manifest(&disk_pak) {
-                Ok(m) => {
-                    let json = pak::manifest_to_json(&m);
-                    send_response(&mut stream, "200 OK", "application/json; charset=utf-8", json.as_bytes(), allowed_origin);
-                }
-                Err(e) => {
-                    let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                    send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
-                }
-            }
-            return;
-        }
-        if path_only == "/__nex_native/pak/warm" || path_only == "/__nex_native/pak/read" {
-            let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
-                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin);
-                return;
-            };
-            let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
-                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin);
-                return;
-            };
-            let disk_pak = dist_dir.join(&rel_pak);
-            if path_only == "/__nex_native/pak/warm" {
-                match pak::read_manifest(&disk_pak) {
-                    Ok(m) => {
-                        let mut warmed = 0usize;
-                        let mut raw_total = 0u64;
-                        let mut packed_total = 0u64;
-                        for entry in &m.entries {
-                            raw_total += entry.raw_size;
-                            packed_total += entry.packed_size;
-                            let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &entry.path, &entry.sha256_raw);
-                            if !cache_fp.exists() {
-                                if let Ok(raw) = pak::read_entry_bytes(&disk_pak, &entry.path) {
-                                    if let Some(par) = cache_fp.parent() {
-                                        let _ = fs::create_dir_all(par);
-                                    }
-                                    if fs::write(&cache_fp, &raw).is_ok() {
-                                        warmed += 1;
-                                    }
-                                }
-                            } else {
-                                warmed += 1;
-                            }
-                        }
-                        let resp = format!("{{\"ok\":true,\"entries\":{},\"warmed\":{},\"rawBytes\":{},\"packedBytes\":{}}}", m.entries.len(), warmed, raw_total, packed_total);
-                        send_response(&mut stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes(), allowed_origin);
+    for req_idx in 0..64usize {
+        let mut header_end = carry_buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        while header_end.is_none() {
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    carry_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = carry_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
                     }
-                    Err(e) => {
-                        let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                        send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
-                    }
-                }
-                return;
-            }
-
-            let Some(entry_name) = extract_json_str(&body_str, "entry") else {
-                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing entry\"}", allowed_origin);
-                return;
-            };
-            let manifest_res = pak::read_manifest(&disk_pak);
-            let Ok(m) = manifest_res else {
-                send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Archive not found\"}", allowed_origin);
-                return;
-            };
-            let Some(norm_entry) = pak::normalize_pak_entry_path(&entry_name) else {
-                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid entry path\"}", allowed_origin);
-                return;
-            };
-            let Some(meta) = m.entries.iter().find(|e| e.path == norm_entry) else {
-                send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Entry not found\"}", allowed_origin);
-                return;
-            };
-            let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &meta.path, &meta.sha256_raw);
-            let payload_res = if cache_fp.exists() {
-                fs::read(&cache_fp).map_err(|e| e.to_string())
-            } else {
-                pak::read_entry_bytes(&disk_pak, &meta.path).map(|raw| {
-                    if let Some(par) = cache_fp.parent() {
-                        let _ = fs::create_dir_all(par);
-                    }
-                    let _ = fs::write(&cache_fp, &raw);
-                    raw
-                })
-            };
-            match payload_res {
-                Ok(raw) => {
-                    let mime = mime_for_path(Path::new(&meta.path));
-                    send_response(&mut stream, "200 OK", mime, &raw, allowed_origin);
-                }
-                Err(e) => {
-                    let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                    send_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
-                }
-            }
-            return;
-        }
-        let (status, resp_json) = handle_native_api(
-            bridge,
-            path_only,
-            &body_str,
-            vault_dir,
-            cached_sse2,
-            cached_neon,
-        );
-        send_response(
-            &mut stream,
-            status,
-            "application/json; charset=utf-8",
-            resp_json.as_bytes(),
-            allowed_origin,
-        );
-        return;
-    }
-
-    let Some(rel) = sanitize_rel_path(path_only) else {
-        send_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden", allowed_origin);
-        return;
-    };
-
-    let mut target = dist_dir.join(&rel);
-    if target.is_dir() {
-        target = target.join("index.html");
-    }
-    if !target.exists() && target.extension().is_none() {
-        let html_fallback = dist_dir.join(format!("{}.html", rel.display()));
-        if html_fallback.exists() {
-            target = html_fallback;
-        }
-    }
-
-    let mime = mime_for_path(&target);
-    if !mime.starts_with("text/html") {
-        if let Some(range_hdr) = req_range.as_deref() {
-            if let Ok(mut f) = fs::File::open(&target) {
-                if let Ok(meta) = f.metadata() {
-                    let total_len = meta.len();
-                    if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
-                        let slice_len = (end - start + 1).min(8 * 1024 * 1024) as usize;
-                        let clamped_end = start + (slice_len as u64) - 1;
-                        let mut slice = vec![0u8; slice_len];
-                        if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut slice).is_ok() {
-                            send_range_response(&mut stream, mime, &slice, start, clamped_end, total_len, allowed_origin);
-                            return;
-                        }
-                    } else {
-                        send_response(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Invalid Range", allowed_origin);
+                    if carry_buf.len() > 131072 {
                         return;
                     }
                 }
+                Err(_) => return,
             }
         }
-    }
 
-    match fs::read(&target) {
-        Ok(bytes) => {
-            let payload = if mime.starts_with("text/html") {
-                inject_token_meta(&bytes, native_token)
-            } else {
-                bytes
-            };
-            send_response(&mut stream, "200 OK", mime, &payload, allowed_origin);
+        let Some(hdr_end) = header_end else { return; };
+        let (method_owned, path_owned, content_len, req_origin, req_token, req_range, wants_close) = {
+            let hdr_str = String::from_utf8_lossy(&carry_buf[..hdr_end]);
+            let mut lines = hdr_str.lines();
+            let req_line = lines.next().unwrap_or("");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let full_url = parts.next().unwrap_or("/");
+            let http_ver = parts.next().unwrap_or("HTTP/1.1");
+            let path_only = full_url.split('?').next().unwrap_or("/").to_string();
+
+            let mut content_len = 0usize;
+            let mut req_origin: Option<String> = None;
+            let mut req_token: Option<String> = None;
+            let mut req_range: Option<String> = None;
+            let mut wants_close = http_ver.eq_ignore_ascii_case("HTTP/1.0") || req_idx >= 63;
+
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("Content-Length") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0).min(1024 * 1024);
+                    } else if k.eq_ignore_ascii_case("Origin") {
+                        req_origin = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("X-Nex-Native-Token") {
+                        req_token = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("Range") {
+                        req_range = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("Connection") {
+                        let val = v.trim();
+                        if val.eq_ignore_ascii_case("close") {
+                            wants_close = true;
+                        } else if val.eq_ignore_ascii_case("keep-alive") && req_idx < 63 {
+                            wants_close = false;
+                        }
+                    }
+                }
+            }
+            (method, path_only, content_len, req_origin, req_token, req_range, wants_close)
+        };
+        let keep_alive = !wants_close;
+
+        let allowed_origin = req_origin
+            .as_deref()
+            .filter(|o| is_allowed_origin(manifest, o, bound_port));
+
+        while carry_buf.len() < hdr_end + content_len {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => carry_buf.extend_from_slice(&tmp[..n]),
+            }
         }
-        Err(_) => {
-            send_response(&mut stream, "404 Not Found", "text/plain", b"Not Found", allowed_origin);
+        let body_end = (hdr_end + content_len).min(carry_buf.len());
+        let body_bytes = carry_buf[hdr_end..body_end].to_vec();
+        carry_buf.drain(..body_end);
+        let method = method_owned.as_str();
+        let path_only = path_owned.as_str();
+
+        if method == "OPTIONS" {
+            if req_origin.is_some() && allowed_origin.is_none() {
+                send_response(&mut stream, "403 Forbidden", "text/plain", b"CORS Forbidden", None, false);
+                return;
+            }
+            send_response(&mut stream, "204 No Content", "text/plain", b"", allowed_origin, keep_alive);
+            if !keep_alive { return; }
+            continue;
+        }
+
+        if path_only.starts_with("/__nex_native/") {
+            if req_origin.is_some() && allowed_origin.is_none() {
+                send_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"Disallowed origin\"}",
+                    None,
+                    false,
+                );
+                return;
+            }
+            let provided = req_token.as_deref().unwrap_or("");
+            if !ct_eq(provided, native_token) {
+                send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"Missing or invalid X-Nex-Native-Token\"}",
+                    allowed_origin,
+                    false,
+                );
+                return;
+            }
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            if path_only == "/__nex_native/pak/manifest" {
+                let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
+                    send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
+                    send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let disk_pak = dist_dir.join(rel_pak);
+                match pak::read_manifest(&disk_pak) {
+                    Ok(m) => {
+                        let json = pak::manifest_to_json(&m);
+                        send_response(&mut stream, "200 OK", "application/json; charset=utf-8", json.as_bytes(), allowed_origin, keep_alive);
+                    }
+                    Err(e) => {
+                        let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                        send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin, keep_alive);
+                    }
+                }
+                if !keep_alive { return; }
+                continue;
+            }
+            if path_only == "/__nex_native/pak/warm" || path_only == "/__nex_native/pak/read" {
+                let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
+                    send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
+                    send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let disk_pak = dist_dir.join(&rel_pak);
+                if path_only == "/__nex_native/pak/warm" {
+                    match pak::read_manifest(&disk_pak) {
+                        Ok(m) => {
+                            let mut warmed = 0usize;
+                            let mut raw_total = 0u64;
+                            let mut packed_total = 0u64;
+                            for entry in &m.entries {
+                                raw_total += entry.raw_size;
+                                packed_total += entry.packed_size;
+                                let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &entry.path, &entry.sha256_raw);
+                                if !cache_fp.exists() {
+                                    if let Ok(raw) = pak::read_entry_bytes(&disk_pak, &entry.path) {
+                                        if let Some(par) = cache_fp.parent() {
+                                            let _ = fs::create_dir_all(par);
+                                        }
+                                        if fs::write(&cache_fp, &raw).is_ok() {
+                                            warmed += 1;
+                                        }
+                                    }
+                                } else {
+                                    warmed += 1;
+                                }
+                            }
+                            let evicted = enforce_pak_cache_budget(vault_dir, DEFAULT_PAK_CACHE_MAX_BYTES);
+                            let resp = format!("{{\"ok\":true,\"entries\":{},\"warmed\":{},\"evicted\":{},\"rawBytes\":{},\"packedBytes\":{}}}", m.entries.len(), warmed, evicted, raw_total, packed_total);
+                            send_response(&mut stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes(), allowed_origin, keep_alive);
+                        }
+                        Err(e) => {
+                            let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                            send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin, keep_alive);
+                        }
+                    }
+                    if !keep_alive { return; }
+                    continue;
+                }
+
+                let Some(entry_name) = extract_json_str(&body_str, "entry") else {
+                    send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing entry\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let manifest_res = pak::read_manifest(&disk_pak);
+                let Ok(m) = manifest_res else {
+                    send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Archive not found\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let Some(norm_entry) = pak::normalize_pak_entry_path(&entry_name) else {
+                    send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid entry path\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let Some(meta) = m.entries.iter().find(|e| e.path == norm_entry) else {
+                    send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Entry not found\"}", allowed_origin, keep_alive);
+                    if !keep_alive { return; }
+                    continue;
+                };
+                let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &meta.path, &meta.sha256_raw);
+                let payload_res = if cache_fp.exists() {
+                    fs::read(&cache_fp).map_err(|e| e.to_string())
+                } else {
+                    pak::read_entry_bytes(&disk_pak, &meta.path).map(|raw| {
+                        if let Some(par) = cache_fp.parent() {
+                            let _ = fs::create_dir_all(par);
+                        }
+                        let _ = fs::write(&cache_fp, &raw);
+                        let _ = enforce_pak_cache_budget(vault_dir, DEFAULT_PAK_CACHE_MAX_BYTES);
+                        raw
+                    })
+                };
+                match payload_res {
+                    Ok(raw) => {
+                        let mime = mime_for_path(Path::new(&meta.path));
+                        send_response(&mut stream, "200 OK", mime, &raw, allowed_origin, keep_alive);
+                    }
+                    Err(e) => {
+                        let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                        send_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin, keep_alive);
+                    }
+                }
+                if !keep_alive { return; }
+                continue;
+            }
+            let (status, resp_json) = handle_native_api(
+                bridge,
+                path_only,
+                &body_str,
+                vault_dir,
+                cached_sse2,
+                cached_neon,
+            );
+            send_response(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp_json.as_bytes(),
+                allowed_origin,
+                keep_alive,
+            );
+            if !keep_alive { return; }
+            continue;
+        }
+
+        let Some(rel) = sanitize_rel_path(path_only) else {
+            send_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden", allowed_origin, keep_alive);
+            if !keep_alive { return; }
+            continue;
+        };
+
+        let mut target = dist_dir.join(&rel);
+        if target.is_dir() {
+            target = target.join("index.html");
+        }
+        if !target.exists() && target.extension().is_none() {
+            let html_fallback = dist_dir.join(format!("{}.html", rel.display()));
+            if html_fallback.exists() {
+                target = html_fallback;
+            }
+        }
+
+        let mime = mime_for_path(&target);
+        if !mime.starts_with("text/html") {
+            if let Some(range_hdr) = req_range.as_deref() {
+                if let Ok(mut f) = fs::File::open(&target) {
+                    if let Ok(meta) = f.metadata() {
+                        let total_len = meta.len();
+                        if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
+                            let slice_len = (end - start + 1).min(8 * 1024 * 1024) as usize;
+                            let clamped_end = start + (slice_len as u64) - 1;
+                            let mut slice = vec![0u8; slice_len];
+                            if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut slice).is_ok() {
+                                send_range_response(&mut stream, mime, &slice, start, clamped_end, total_len, allowed_origin, keep_alive);
+                                if !keep_alive { return; }
+                                continue;
+                            }
+                        } else {
+                            send_response(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Invalid Range", allowed_origin, keep_alive);
+                            if !keep_alive { return; }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        match fs::read(&target) {
+            Ok(bytes) => {
+                let payload = if mime.starts_with("text/html") {
+                    inject_token_meta(&bytes, native_token)
+                } else {
+                    bytes
+                };
+                send_response(&mut stream, "200 OK", mime, &payload, allowed_origin, keep_alive);
+            }
+            Err(_) => {
+                send_response(&mut stream, "404 Not Found", "text/plain", b"Not Found", allowed_origin, keep_alive);
+            }
+        }
+        if !keep_alive {
+            return;
         }
     }
 }
@@ -989,6 +1088,7 @@ pub fn run_cli_host<B: HostBridge>(bridge: Arc<B>, default_port: u16) -> ! {
     let vault_dir = bridge.vault_dir();
     journal::init(&vault_dir);
     journal::purge_expired(&vault_dir);
+    let _ = enforce_pak_cache_budget(&vault_dir, DEFAULT_PAK_CACHE_MAX_BYTES);
 
     if args.iter().any(|a| a == "--audit" || a == "--diagnose") {
         std::process::exit(run_audit(bridge.as_ref(), &vault_dir));
@@ -1042,10 +1142,10 @@ pub fn run_cli_host<B: HostBridge>(bridge: Arc<B>, default_port: u16) -> ! {
     let dist_arc = Arc::new(dist_dir);
     let vault_arc = Arc::new(vault_dir);
     let token_arc = Arc::new(native_token);
-    let (tx, rx) = mpsc::sync_channel::<TcpStream>(128);
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(256);
     let rx_shared = Arc::new(Mutex::new(rx));
 
-    for _ in 0..6 {
+    for _ in 0..8 {
         let b = Arc::clone(&bridge);
         let m = Arc::clone(&manifest_arc);
         let d = Arc::clone(&dist_arc);

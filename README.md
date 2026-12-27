@@ -9,12 +9,12 @@
 Nexium splits responsibilities between portable Rust workspace crates and thin OS-specific backends:
 
 - **Decoupled App ABI (`nexium_abi`)**: Defines `NEXIUM_ABI_VERSION` (`0x0002_0000`), capability flags (`CAP_CRYPTO`, `CAP_JOURNAL`, `CAP_TRIE`, `CAP_PHYSICS`, `CAP_POWER`, `CAP_PIXEL`, `CAP_LAYOUT`, `CAP_TEXT`), `EngineManifestConfig` (`nexium.toml` parser supporting `Pixel` and `Hybrid` modes), and zero-copy SPSC ring / frame arena primitives.
-- **Asset Compressor & Streaming Pak (`crates/nexium_pak`)**: Zero-dependency `.nxpak` binary packager + pure-Rust LZ4 block codec (`lz4_compress_block` / `lz4_decompress_block`) with SHA-256 & 64-bit FNV-1a integrity, aligned byte offsets for HTTP `Range` (`206 Partial Content`) streaming, and automatic passthrough for pre-compressed media/GPU assets (`.png`, `.webp`, `.ktx2`, `.ogg`, `.mp4`).
+- **Asset Compressor & Streaming Pak (`crates/nexium_pak`)**: Zero-dependency `.nxpak` binary packager + pure-Rust LZ4 block (`lz4`) and multi-block chunked streaming (`lz4c`, default `64 KiB` chunks) codecs with SHA-256 & 64-bit FNV-1a integrity, aligned byte offsets for HTTP `Range` (`206 Partial Content`) streaming, automatic passthrough for pre-compressed media/GPU assets (`.png`, `.webp`, `.ktx2`, `.ogg`, `.mp4`), plus pure-Rust vertex `snorm16` / octahedral normal quantizers (`quantize_vec3_snorm16`, `quantize_oct_normal`) and mipmapped BC1 KTX2 encoding (`encode_rgba_to_bc1_ktx2`).
 - **Core Native Engine (`crates/nexium_engine`)**:
   - `crypto.rs` — RFC 8439 ChaCha20-Poly1305 AEAD envelope sealing/opening (`seal_hex` / `open_hex`) and SHA-256 hashing.
   - `journal.rs` — App-private ephemeral `.njl` binary journal with TTL tracking (`append`, `read_window`, `delete_message`, `purge_expired`, `wipe_all`).
   - `sticker_trie.rs` — Prefix trie (`StickerTrie`) sorted by favorite and recency scores for 25,000+ entries.
-  - `desktop_host.rs` — Loopback static host supporting `206` HTTP byte ranges + `/__nex_native/*` JSON-RPC bridge (`capabilities`, `sha256`, `sticker-trie/*`, `power-status`, `game-governor`, `/__nex_native/pak/manifest|warm|read`, working-set trim, path sanitization).
+  - `desktop_host.rs` — Loopback static host (`8` worker threads) supporting HTTP/1.1 `Connection: keep-alive` socket reuse (up to `64` requests per socket), `206` HTTP byte ranges, bounded `256 MiB` LRU eviction on `pak_cache/`, and the `/__nex_native/*` JSON-RPC bridge (`capabilities`, `sha256`, `sticker-trie/*`, `power-status`, `game-governor`, `/__nex_native/pak/manifest|warm|read`, working-set trim, path sanitization).
   - `power.rs`, `physics.rs`, `ffi.rs` — Thermal/charging power policies and C ABI exports (`include/nexium_engine.h`).
 - **Rendering, Text, Layout, Input & GPU Pacing**:
   - `nexium_hal_gpu` — Pipeline pre-warming, triple-buffered mailbox updates, and host GPU/VSync pacing (`vsync_pacer` respects power caps and tracks dropped frames).
@@ -22,8 +22,8 @@ Nexium splits responsibilities between portable Rust workspace crates and thin O
   - `nexium_layout` — Flex row solver, transform-only fast path, and virtualized slot windowing.
   - `nexium_text` — Mixed-script BiDi/shaper + glyph atlas packing with grapheme/ZWJ emoji and Yoruba diacritic preservation.
   - `nexium_input` — Gesture arena (distinguishing edge-swipe, back, scroll, and tap) and IME buffer semantics.
-- **Web-Game Accelerator & JS SDK (`sdk/nexium-game-boost.js`, `sdk/nexium-pak-worker.js`)**: Drop-in ES modules connecting WebGL2/WebGPU/Canvas2D games to background Web Worker `.nxpak` streaming + WASM LZ4 decompression (`ImageBitmap` off-main-thread decode), `KHR_parallel_shader_compile` async warmup, thermal/frame-time dynamic DPR scaling, native CPU boost + RAM trim, and direct `Float32Array` bindings to WASM physics.
-- **`no_std` WebAssembly Core (`backend/rust_physics_wasm`, ABI `105`)**: Compiles to `24,498` bytes on disk (`wasm32-unknown-unknown`) with zero heap allocations—covering 8-channel 4× sub-stepped harmonic springs, hyperbolic rubber-band swipe damping, bidirectional 50-item chat windowing, FNV-1a hashing, UTF-8 query scoring, `nex_lz4_decompress_block` (`356.1 MB/s` measured linear-memory decode), and a 2,048-body Structure-of-Arrays spatial-hash collision solver (`1.497 ms` avg/frame for 2,000 active colliding bodies in Node WASM benchmark).
+- **Web-Game Accelerator & JS SDK (`sdk/nexium-game-boost.js`, `sdk/nexium-pak-worker.js`)**: Drop-in ES modules connecting WebGL2/WebGPU/Canvas2D games to a multi-worker `.nxpak` streaming pool (`lz4` & `lz4c` chunked) with priority scheduling (`0..2`), `AbortSignal` cancellation, bounded O(1) LRU `ImageBitmap` / `ArrayBuffer` caching (`maxCacheBytes`), `detectWasmSimd()` auto-selection of SIMD128 WASM, `KHR_parallel_shader_compile` async warmup, predictive `qualityTier` (`0..3`) shedding before dynamic DPR scaling, `connectPhysics()`, and `connectFrustumCuller()`.
+- **`no_std` WebAssembly Core (`backend/rust_physics_wasm`, ABI `106`)**: Dual universal scalar (`nexium_physics.wasm`, `25,574` B) and SIMD128 (`nexium_physics_simd.wasm`, `25,574` B) builds (`wasm32-unknown-unknown`) with zero heap allocations—covering 8-channel 4× sub-stepped harmonic springs, hyperbolic rubber-band swipe damping, bidirectional 50-item chat windowing, FNV-1a hashing, UTF-8 query scoring, `nex_lz4_decompress_block` (`364.4 MB/s` SIMD128 vs `222.4 MB/s` scalar in Node WASM benchmark), a 2,048-body SoA spatial-hash collision solver (`1.0011 ms` SIMD128 / `1.2434 ms` scalar avg/frame for 2,000 active colliding bodies), and a 4,096-instance 3D frustum AABB culler + column-major `mat4` packer (`nex_game_cull_aabbs_frustum` + `nex_game_pack_instance_mat4s`: `0.3936 ms` SIMD128 / `0.4963 ms` scalar for 4,096 instances).
 - **OS-Specific Hosts & Assembly Layers**:
   - **Android**: `android_cpp/` (`nexium_c_core.c`, `nexium_asm_arm64.S` with `cntvct_el0` and NEON vector peaks) + `backend/rust_android_core/`.
   - **Windows**: `crates/nexium_desktop_win/` (Win32 CPU/memory telemetry, priority boost, working-set trims, and x64 `nexium_win_asm.S`).
@@ -55,7 +55,7 @@ Nexium Engine/
 ├── sdk/
 │   ├── nexium-game-boost.js       # Web-game DPR governor, shader warmup & WASM physics SDK
 │   └── nexium-pak-worker.js       # Off-main-thread .nxpak HTTP Range + WASM LZ4 worker
-├── public/wasm/                   # Prebuilt nexium_physics.wasm (ABI 105)
+├── public/wasm/                   # Prebuilt nexium_physics.wasm + nexium_physics_simd.wasm (ABI 106)
 ├── backend/
 │   ├── rust_physics_wasm/         # #![no_std] wasm32 physics, LZ4 & collision kernel
 │   └── rust_android_core/         # Android JNI Rust crate (libnexium_rust_android.so)
@@ -102,7 +102,7 @@ cargo run -p nexium_cli -- build windows --release
 Available CLI subcommands:
 - `nexium doctor` — Checks `rustc`, `cargo`, `rustup`, `node`, `java`, and detects host GPU/VSync backends.
 - `nexium create <name> [--hybrid]` — Scaffolds a new Nexium Pixel or Hybrid application.
-- `nexium pack <dir> <out.nxpak> [--raw]` — Compresses game/app assets with LZ4 (skipping already compressed formats) and builds a range-indexed `.nxpak` container.
+- `nexium pack <dir> <out.nxpak> [--raw] [--chunk-kb <N>]` — Compresses game/app assets with LZ4 or `lz4c` streaming chunks (`--chunk-kb`, default `64`) and builds a range-indexed `.nxpak` container.
 - `nexium pak-info <file.nxpak>` — Lists entries, codecs, raw/packed sizes, byte offsets, and SHA-256 digests.
 - `nexium run [--release]` — Builds and launches the project configured by `nexium.toml`.
 - `nexium build <target> [--release]` — Targets `android`, `ios`, `windows`, or `linux`.

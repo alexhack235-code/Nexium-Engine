@@ -267,10 +267,20 @@ fn main() {
                 .map(|s| s.as_str())
                 .unwrap_or("dist/game.nxpak");
             let force_raw = args.iter().any(|a| a == "--raw");
+            let chunk_kb = args
+                .iter()
+                .position(|a| a == "--chunk-kb")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(64);
             match pack_directory(
                 &PathBuf::from(src_dir),
                 &PathBuf::from(out_arg),
-                PackOptions { force_raw, min_savings_pct: 5 },
+                PackOptions {
+                    force_raw,
+                    min_savings_pct: 5,
+                    chunk_bytes: chunk_kb.max(4).saturating_mul(1024),
+                },
             ) {
                 Ok(rep) => {
                     let ratio = if rep.total_raw_bytes > 0 {

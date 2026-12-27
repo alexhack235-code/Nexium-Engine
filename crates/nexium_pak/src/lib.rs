@@ -39,6 +39,7 @@ const LZ4_MAX_DISTANCE: usize = 65535;
 pub enum PakCodec {
     Raw = 0,
     Lz4Block = 1,
+    Lz4Chunked = 2,
 }
 
 impl PakCodec {
@@ -46,6 +47,7 @@ impl PakCodec {
         match v {
             0 => Ok(Self::Raw),
             1 => Ok(Self::Lz4Block),
+            2 => Ok(Self::Lz4Chunked),
             _ => Err(format!("Unsupported .nxpak codec id {}", v)),
         }
     }
@@ -54,9 +56,13 @@ impl PakCodec {
         match self {
             Self::Raw => "raw",
             Self::Lz4Block => "lz4",
+            Self::Lz4Chunked => "lz4c",
         }
     }
 }
+
+pub const DEFAULT_CHUNK_BYTES: u32 = 64 * 1024;
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PakEntryMeta {
@@ -90,12 +96,24 @@ pub struct PackBuildReport {
     pub total_file_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct PackOptions {
     /// Store every file uncompressed (`Raw`) without attempting LZ4.
     pub force_raw: bool,
     /// Minimum ratio savings required (e.g. `5` => packed must be <= 95% of raw to keep LZ4).
     pub min_savings_pct: u8,
+    /// Chunk size (in bytes) above which assets automatically use streaming `Lz4Chunked` blocks (`0` = default 64 KiB).
+    pub chunk_bytes: u32,
+}
+
+impl Default for PackOptions {
+    fn default() -> Self {
+        Self {
+            force_raw: false,
+            min_savings_pct: 5,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+        }
+    }
 }
 
 const K256: [u32; 64] = [
@@ -491,15 +509,27 @@ pub fn pack_directory(src_dir: &Path, out_file: &Path, opts: PackOptions) -> Res
         let data_offset = out.stream_position().map_err(|e| e.to_string())?;
 
         let try_lz4 = !opts.force_raw && raw_size >= 64 && !is_precompressed_extension(&rel_path);
+        let chunk_threshold = if opts.chunk_bytes == 0 { DEFAULT_CHUNK_BYTES } else { opts.chunk_bytes.max(4096) } as usize;
         let (codec, payload): (PakCodec, Vec<u8>) = if try_lz4 {
-            let comp = lz4_compress_block(&raw_bytes);
             let max_kept = (raw_size.saturating_mul(100 - min_savings)) / 100;
-            if (comp.len() as u64) <= max_kept && comp.len() < raw_bytes.len() {
-                compressed_count += 1;
-                (PakCodec::Lz4Block, comp)
+            if raw_bytes.len() > chunk_threshold {
+                let comp_chunked = lz4_compress_chunked(&raw_bytes, chunk_threshold);
+                if (comp_chunked.len() as u64) <= max_kept && comp_chunked.len() < raw_bytes.len() {
+                    compressed_count += 1;
+                    (PakCodec::Lz4Chunked, comp_chunked)
+                } else {
+                    raw_stored_count += 1;
+                    (PakCodec::Raw, raw_bytes)
+                }
             } else {
-                raw_stored_count += 1;
-                (PakCodec::Raw, raw_bytes)
+                let comp = lz4_compress_block(&raw_bytes);
+                if (comp.len() as u64) <= max_kept && comp.len() < raw_bytes.len() {
+                    compressed_count += 1;
+                    (PakCodec::Lz4Block, comp)
+                } else {
+                    raw_stored_count += 1;
+                    (PakCodec::Raw, raw_bytes)
+                }
             }
         } else {
             raw_stored_count += 1;
@@ -666,12 +696,326 @@ pub fn read_entry_bytes(pak_path: &Path, entry_path: &str) -> Result<Vec<u8>, St
     let raw = match meta.codec {
         PakCodec::Raw => packed,
         PakCodec::Lz4Block => lz4_decompress_block(&packed, meta.raw_size as usize)?,
+        PakCodec::Lz4Chunked => lz4_decompress_chunked(&packed, meta.raw_size as usize)?,
     };
 
     if sha256_bytes(&raw) != meta.sha256_raw {
         return Err(format!("SHA-256 verification failed for '{}'", meta.path));
     }
     Ok(raw)
+}
+
+/// Compresses large payloads as independent fixed-size LZ4 chunks (`[chunk_bytes_u32, count_u32]`,
+/// then `count` records of `[raw_len_u32, packed_len_u32]`, then concatenated chunk bytes).
+pub fn lz4_compress_chunked(src: &[u8], chunk_bytes: usize) -> Vec<u8> {
+    let cs = chunk_bytes.max(4096);
+    if src.is_empty() {
+        let mut empty = Vec::with_capacity(8);
+        empty.extend_from_slice(&(cs as u32).to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        return empty;
+    }
+    let chunks: Vec<&[u8]> = src.chunks(cs).collect();
+    let mut table = Vec::with_capacity(8 + chunks.len() * 8);
+    table.extend_from_slice(&(cs as u32).to_le_bytes());
+    table.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+
+    let mut payloads = Vec::with_capacity(src.len() / 2 + 64);
+    for slice in chunks {
+        let comp = lz4_compress_block(slice);
+        if comp.len() < slice.len() {
+            table.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            table.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            payloads.extend_from_slice(&comp);
+        } else {
+            table.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            table.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            payloads.extend_from_slice(slice);
+        }
+    }
+    table.extend_from_slice(&payloads);
+    table
+}
+
+pub fn lz4_decompress_chunked(src: &[u8], expected_raw_len: usize) -> Result<Vec<u8>, String> {
+    if src.len() < 8 {
+        return Err("Truncated Lz4Chunked header".to_string());
+    }
+    let _chunk_sz = u32::from_le_bytes(src[0..4].try_into().unwrap());
+    let chunk_count = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+    let table_end = 8usize.saturating_add(chunk_count.saturating_mul(8));
+    if table_end > src.len() {
+        return Err("Truncated Lz4Chunked table".to_string());
+    }
+    let mut out = Vec::with_capacity(expected_raw_len);
+    let mut pos = table_end;
+    for idx in 0..chunk_count {
+        let rec = 8 + idx * 8;
+        let raw_len = u32::from_le_bytes(src[rec..rec + 4].try_into().unwrap()) as usize;
+        let packed_len = u32::from_le_bytes(src[rec + 4..rec + 8].try_into().unwrap()) as usize;
+        if pos.saturating_add(packed_len) > src.len() {
+            return Err("Truncated Lz4Chunked payload".to_string());
+        }
+        let slice = &src[pos..pos + packed_len];
+        pos += packed_len;
+        if packed_len == raw_len {
+            out.extend_from_slice(slice);
+        } else {
+            let dec = lz4_decompress_block(slice, raw_len)?;
+            out.extend_from_slice(&dec);
+        }
+    }
+    if out.len() != expected_raw_len {
+        return Err(format!("Lz4Chunked decoded {} bytes, expected {}", out.len(), expected_raw_len));
+    }
+    Ok(out)
+}
+
+/// Quantizes `f32` xyz vertex positions (`len % 3 == 0`) to normalized 16-bit signed integers (`50%` VRAM/bandwidth saving).
+pub fn quantize_vec3_snorm16(positions: &[f32]) -> Result<(Vec<i16>, [f32; 3], [f32; 3]), String> {
+    if positions.is_empty() || positions.len() % 3 != 0 {
+        return Err("Positions slice must be non-empty multiple of 3".to_string());
+    }
+    let mut min_b = [f32::INFINITY; 3];
+    let mut max_b = [f32::NEG_INFINITY; 3];
+    for v in positions.chunks_exact(3) {
+        for axis in 0..3 {
+            if v[axis] < min_b[axis] { min_b[axis] = v[axis]; }
+            if v[axis] > max_b[axis] { max_b[axis] = v[axis]; }
+        }
+    }
+    let mut out = Vec::with_capacity(positions.len());
+    for v in positions.chunks_exact(3) {
+        for axis in 0..3 {
+            let span = (max_b[axis] - min_b[axis]).max(1e-6);
+            let norm = ((v[axis] - min_b[axis]) / span) * 2.0 - 1.0;
+            let q = (norm.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out.push(q);
+        }
+    }
+    Ok((out, min_b, max_b))
+}
+
+pub fn dequantize_vec3_snorm16(quantized: &[i16], min_b: [f32; 3], max_b: [f32; 3]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(quantized.len());
+    for v in quantized.chunks_exact(3) {
+        for axis in 0..3 {
+            let span = (max_b[axis] - min_b[axis]).max(1e-6);
+            let unit01 = ((v[axis] as f32 / 32767.0) + 1.0) * 0.5;
+            out.push(min_b[axis] + unit01 * span);
+        }
+    }
+    out
+}
+
+/// Encodes a unit 3D normal (`12` bytes `f32x3`) into 2 bytes octahedral `i8x2` (`83%` memory reduction).
+pub fn quantize_oct_normal(nx: f32, ny: f32, nz: f32) -> [i8; 2] {
+    let l1 = nx.abs() + ny.abs() + nz.abs();
+    let (mut ox, mut oy) = if l1 > 1e-6 { (nx / l1, ny / l1) } else { (0.0, 0.0) };
+    if nz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let next_x = (1.0 - oy.abs()) * sx;
+        let next_y = (1.0 - ox.abs()) * sy;
+        ox = next_x;
+        oy = next_y;
+    }
+    [
+        (ox.clamp(-1.0, 1.0) * 127.0).round() as i8,
+        (oy.clamp(-1.0, 1.0) * 127.0).round() as i8,
+    ]
+}
+
+pub fn dequantize_oct_normal(oct: [i8; 2]) -> [f32; 3] {
+    let mut x = (oct[0] as f32) / 127.0;
+    let mut y = (oct[1] as f32) / 127.0;
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        let sx = if x >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if y >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - y.abs()) * sx;
+        let ny = (1.0 - x.abs()) * sy;
+        x = nx;
+        y = ny;
+    }
+    let len = (x * x + y * y + z * z).sqrt().max(1e-6);
+    [x / len, y / len, z / len]
+}
+
+#[inline(always)]
+fn rgb_to_565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+}
+
+#[inline(always)]
+fn unpack_565(c: u16) -> [i32; 3] {
+    let r = ((c >> 11) & 31) as i32;
+    let g = ((c >> 5) & 63) as i32;
+    let b = (c & 31) as i32;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+}
+
+fn encode_bc1_level(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let bx_count = (width as usize + 3) / 4;
+    let by_count = (height as usize + 3) / 4;
+    let mut out = Vec::with_capacity(bx_count * by_count * 8);
+    let w = width as usize;
+    let h = height as usize;
+
+    for by in 0..by_count {
+        for bx in 0..bx_count {
+            let mut block = [[0u8; 3]; 16];
+            let mut min_lum = i32::MAX;
+            let mut max_lum = i32::MIN;
+            let mut min_rgb = [255u8; 3];
+            let mut max_rgb = [0u8; 3];
+
+            for py in 0..4 {
+                for px in 0..4 {
+                    let sx = (bx * 4 + px).min(w - 1);
+                    let sy = (by * 4 + py).min(h - 1);
+                    let idx = (sy * w + sx) * 4;
+                    let rgb = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+                    block[py * 4 + px] = rgb;
+                    let lum = rgb[0] as i32 * 30 + rgb[1] as i32 * 59 + rgb[2] as i32 * 11;
+                    if lum < min_lum {
+                        min_lum = lum;
+                        min_rgb = rgb;
+                    }
+                    if lum > max_lum {
+                        max_lum = lum;
+                        max_rgb = rgb;
+                    }
+                }
+            }
+
+            let mut c0 = rgb_to_565(max_rgb[0], max_rgb[1], max_rgb[2]);
+            let mut c1 = rgb_to_565(min_rgb[0], min_rgb[1], min_rgb[2]);
+            if c0 < c1 {
+                core::mem::swap(&mut c0, &mut c1);
+            } else if c0 == c1 {
+                c0 = c0.saturating_add(1);
+                if c0 == c1 {
+                    c1 = c1.saturating_sub(1);
+                }
+            }
+
+            let p0 = unpack_565(c0);
+            let p1 = unpack_565(c1);
+            let palette = [
+                p0,
+                p1,
+                [(2 * p0[0] + p1[0]) / 3, (2 * p0[1] + p1[1]) / 3, (2 * p0[2] + p1[2]) / 3],
+                [(p0[0] + 2 * p1[0]) / 3, (p0[1] + 2 * p1[1]) / 3, (p0[2] + 2 * p1[2]) / 3],
+            ];
+
+            let mut indices = 0u32;
+            for i in 0..16 {
+                let px = block[i];
+                let mut best_idx = 0u32;
+                let mut best_dist = i32::MAX;
+                for (ci, pal) in palette.iter().enumerate() {
+                    let dr = px[0] as i32 - pal[0];
+                    let dg = px[1] as i32 - pal[1];
+                    let db = px[2] as i32 - pal[2];
+                    let d = dr * dr + dg * dg + db * db;
+                    if d < best_dist {
+                        best_dist = d;
+                        best_idx = ci as u32;
+                    }
+                }
+                indices |= best_idx << (i * 2);
+            }
+
+            out.extend_from_slice(&c0.to_le_bytes());
+            out.extend_from_slice(&c1.to_le_bytes());
+            out.extend_from_slice(&indices.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn downsample_rgba_2x(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = x * 2;
+            let sy = y * 2;
+            let mut sum = [0u32; 4];
+            for oy in 0..2 {
+                for ox in 0..2 {
+                    let cx = (sx + ox).min(w - 1);
+                    let cy = (sy + oy).min(h - 1);
+                    let idx = ((cy * w + cx) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += rgba[idx + c] as u32;
+                    }
+                }
+            }
+            let dst = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                out[dst + c] = (sum[c] / 4) as u8;
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Compresses an RGBA8 image into a mipmapped BC1/DXT1 KTX2 container (`8:1` VRAM reduction).
+pub fn encode_rgba_to_bc1_ktx2(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
+        return Err("RGBA buffer dimensions mismatch".to_string());
+    }
+    let mut mips: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut cur_rgba = rgba.to_vec();
+    let mut cw = width;
+    let mut ch = height;
+    loop {
+        let level_bytes = encode_bc1_level(&cur_rgba, cw, ch);
+        mips.push((cw, ch, level_bytes));
+        if cw == 1 && ch == 1 {
+            break;
+        }
+        let (next_rgba, nw, nh) = downsample_rgba_2x(&cur_rgba, cw, ch);
+        cur_rgba = next_rgba;
+        cw = nw;
+        ch = nh;
+    }
+
+    let level_count = mips.len() as u32;
+    let header_len = 80usize;
+    let level_index_len = (mips.len() * 24) as usize;
+    let data_start = header_len + level_index_len;
+
+    // Reverse mip order in KTX2 payload? KTX2 stores level 0 index first, data offsets ascending or largest-last; we lay out sequentially from data_start
+    let mut ktx = Vec::with_capacity(data_start + mips.iter().map(|m| m.2.len()).sum::<usize>());
+    // KTX 2.0 12-byte identifier
+    ktx.extend_from_slice(&[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]);
+    ktx.extend_from_slice(&133u32.to_le_bytes()); // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+    ktx.extend_from_slice(&1u32.to_le_bytes());   // typeSize
+    ktx.extend_from_slice(&width.to_le_bytes());
+    ktx.extend_from_slice(&height.to_le_bytes());
+    ktx.extend_from_slice(&0u32.to_le_bytes());   // pixelDepth
+    ktx.extend_from_slice(&0u32.to_le_bytes());   // layerCount
+    ktx.extend_from_slice(&1u32.to_le_bytes());   // faceCount
+    ktx.extend_from_slice(&level_count.to_le_bytes());
+    ktx.extend_from_slice(&0u32.to_le_bytes());   // supercompressionScheme (0=none; .nxpak compresses)
+    ktx.extend_from_slice(&[0u8; 32]);           // DFD/KVD/SGD zero offsets
+
+    let mut cur_off = data_start as u64;
+    for (_, _, lvl) in &mips {
+        let len = lvl.len() as u64;
+        ktx.extend_from_slice(&cur_off.to_le_bytes());
+        ktx.extend_from_slice(&len.to_le_bytes());
+        ktx.extend_from_slice(&len.to_le_bytes());
+        cur_off += len;
+    }
+    for (_, _, lvl) in &mips {
+        ktx.extend_from_slice(lvl);
+    }
+    Ok(ktx)
 }
 
 pub fn manifest_to_json(manifest: &PakManifest) -> String {
@@ -737,7 +1081,7 @@ mod tests {
         fs::write(root.join("assets/textures/ui.png"), &fake_png).unwrap();
 
         let pak_path = root.join("game.nxpak");
-        let rep = pack_directory(&root.join("assets"), &pak_path, PackOptions { force_raw: false, min_savings_pct: 5 }).unwrap();
+        let rep = pack_directory(&root.join("assets"), &pak_path, PackOptions { force_raw: false, min_savings_pct: 5, chunk_bytes: 0 }).unwrap();
         assert_eq!(rep.entry_count, 2);
         assert_eq!(rep.compressed_count, 1);
         assert_eq!(rep.raw_stored_count, 1);
@@ -761,7 +1105,7 @@ mod tests {
         fs::create_dir_all(root.join("assets")).unwrap();
         fs::write(root.join("assets/map.json"), b"{\"hello\":\"world\"}").unwrap();
         let pak_path = root.join("corrupt.nxpak");
-        pack_directory(&root.join("assets"), &pak_path, PackOptions { force_raw: true, min_savings_pct: 0 }).unwrap();
+        pack_directory(&root.join("assets"), &pak_path, PackOptions { force_raw: true, min_savings_pct: 0, chunk_bytes: 0 }).unwrap();
 
         let manifest = read_manifest(&pak_path).unwrap();
         let off = manifest.entries[0].data_offset;
@@ -772,6 +1116,45 @@ mod tests {
         let res = read_entry_bytes(&pak_path, "map.json");
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("SHA-256"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_chunked_large_asset_and_bc1_quantizer_checks() {
+        let root = std::env::temp_dir().join(format!("nexium_pak_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("assets")).unwrap();
+
+        let big_map = "{\"chunk\":\"sector_alpha\",\"height\":128,\"flags\":7}".repeat(4000);
+        fs::write(root.join("assets/world.json"), big_map.as_bytes()).unwrap();
+        let pak_path = root.join("world.nxpak");
+        let rep = pack_directory(
+            &root.join("assets"),
+            &pak_path,
+            PackOptions { force_raw: false, min_savings_pct: 5, chunk_bytes: 32 * 1024 },
+        ).unwrap();
+        assert_eq!(rep.compressed_count, 1);
+        let manifest = read_manifest(&pak_path).unwrap();
+        assert_eq!(manifest.entries[0].codec, PakCodec::Lz4Chunked);
+        assert_eq!(read_entry_bytes(&pak_path, "world.json").unwrap(), big_map.as_bytes());
+
+        // Quantizer roundtrip accuracy
+        let verts = [0.0f32, 10.0, -5.0, 25.0, -2.5, 12.5];
+        let (q, mn, mx) = quantize_vec3_snorm16(&verts).unwrap();
+        let dq = dequantize_vec3_snorm16(&q, mn, mx);
+        for (a, b) in verts.iter().zip(dq.iter()) {
+            assert!((a - b).abs() < 0.01, "mismatch {} vs {}", a, b);
+        }
+        let oct = quantize_oct_normal(0.0, 0.7071, 0.7071);
+        let n_out = dequantize_oct_normal(oct);
+        assert!((n_out[1] - 0.7071).abs() < 0.03 && (n_out[2] - 0.7071).abs() < 0.03);
+
+        // BC1/KTX2 mipmapped texture compression (16x16 RGBA 1024 B -> ~272 B KTX2)
+        let rgba = vec![180u8; 16 * 16 * 4];
+        let ktx2 = encode_rgba_to_bc1_ktx2(&rgba, 16, 16).unwrap();
+        assert_eq!(&ktx2[1..4], b"KTX");
+        assert!(ktx2.len() < rgba.len() / 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

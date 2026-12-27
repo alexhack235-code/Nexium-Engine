@@ -59,7 +59,7 @@ fn to_ascii_lower(b: u8) -> u8 {
 /// ABI version tag so JS/telemetry can confirm live Rust WASM execution.
 #[no_mangle]
 pub extern "C" fn nex_physics_abi_version() -> u32 {
-    105
+    106
 }
 
 #[no_mangle]
@@ -1066,6 +1066,147 @@ pub extern "C" fn nex_game_step_and_collide(
     }
 }
 
+// ----------------------------------------------------------------------------
+// 6. 3D FRUSTUM CULLING & INSTANCED MAT4 MATRIX PACKER (0 B ON DISK VIA .BSS)
+// ----------------------------------------------------------------------------
+const GAME_MAX_INSTANCES: usize = 4096;
+static mut GAME_FRUSTUM_PLANES: [f32; 24] = [0.0; 24]; // 6 planes * [nx, ny, nz, d]
+// 6 floats per instance: [cx, cy, cz, hx, hy, hz]
+static mut GAME_CULL_AABBS: [f32; GAME_MAX_INSTANCES * 6] = [0.0; GAME_MAX_INSTANCES * 6];
+static mut GAME_CULL_VISIBLE: [u32; GAME_MAX_INSTANCES] = [0u32; GAME_MAX_INSTANCES];
+// 8 floats input per instance: [tx, ty, tz, sx, sy, sz, yaw_rad, reserved]
+static mut GAME_INST_INPUTS: [f32; GAME_MAX_INSTANCES * 8] = [0.0; GAME_MAX_INSTANCES * 8];
+// 16 floats output per instance: column-major WebGL mat4
+static mut GAME_INST_MAT4S: [f32; GAME_MAX_INSTANCES * 16] = [0.0; GAME_MAX_INSTANCES * 16];
+
+#[no_mangle]
+pub extern "C" fn nex_game_max_instances() -> u32 {
+    GAME_MAX_INSTANCES as u32
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_frustum_planes_ptr() -> *mut f32 {
+    (&raw mut GAME_FRUSTUM_PLANES).cast::<f32>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_cull_aabbs_ptr() -> *mut f32 {
+    (&raw mut GAME_CULL_AABBS).cast::<f32>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_cull_visible_ptr() -> *mut u32 {
+    (&raw mut GAME_CULL_VISIBLE).cast::<u32>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_inst_inputs_ptr() -> *mut f32 {
+    (&raw mut GAME_INST_INPUTS).cast::<f32>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_inst_mat4s_ptr() -> *mut f32 {
+    (&raw mut GAME_INST_MAT4S).cast::<f32>()
+}
+
+/// Tests `count` 3D center+half-extent AABBs against the 6 planes in `GAME_FRUSTUM_PLANES`.
+/// Writes visible instance indices to `GAME_CULL_VISIBLE` and returns visible count.
+#[no_mangle]
+pub extern "C" fn nex_game_cull_aabbs_frustum(count: u32) -> u32 {
+    let n = (count as usize).min(GAME_MAX_INSTANCES);
+    let mut visible = 0usize;
+    unsafe {
+        for i in 0..n {
+            let base = i * 6;
+            let cx = GAME_CULL_AABBS[base];
+            let cy = GAME_CULL_AABBS[base + 1];
+            let cz = GAME_CULL_AABBS[base + 2];
+            let hx = GAME_CULL_AABBS[base + 3];
+            let hy = GAME_CULL_AABBS[base + 4];
+            let hz = GAME_CULL_AABBS[base + 5];
+
+            let mut inside = true;
+            for p in 0..6 {
+                let pb = p * 4;
+                let nx = GAME_FRUSTUM_PLANES[pb];
+                let ny = GAME_FRUSTUM_PLANES[pb + 1];
+                let nz = GAME_FRUSTUM_PLANES[pb + 2];
+                let d = GAME_FRUSTUM_PLANES[pb + 3];
+                let dist = nx * cx + ny * cy + nz * cz + d;
+                let radius_proj = abs_f32(nx) * hx + abs_f32(ny) * hy + abs_f32(nz) * hz;
+                if dist + radius_proj < 0.0 {
+                    inside = false;
+                    break;
+                }
+            }
+            if inside {
+                GAME_CULL_VISIBLE[visible] = i as u32;
+                visible += 1;
+            }
+        }
+    }
+    visible as u32
+}
+
+#[inline(always)]
+fn fast_sincos(angle: f32) -> (f32, f32) {
+    // Range-reduce to [-PI, PI]
+    const PI: f32 = 3.14159265;
+    const TWO_PI: f32 = 6.2831853;
+    let mut x = angle;
+    let turns = (x / TWO_PI) as i32;
+    x -= (turns as f32) * TWO_PI;
+    if x > PI { x -= TWO_PI; }
+    if x < -PI { x += TWO_PI; }
+    // Bhaskara/polynomial approximation accurate enough for game instance yaw matrices
+    let x2 = x * x;
+    let s = x * (1.0 - x2 * (0.16666667 - x2 * (0.00833333 - x2 * 0.00019841)));
+    let c = 1.0 - x2 * (0.5 - x2 * (0.04166667 - x2 * 0.00138889));
+    (s, c)
+}
+
+/// Packs `count` Y-axis rotated TRS instances from `GAME_INST_INPUTS` into column-major `mat4`s
+/// inside `GAME_INST_MAT4S` for a single WebGL2/WebGPU `bufferSubData` upload.
+#[no_mangle]
+pub extern "C" fn nex_game_pack_instance_mat4s(count: u32) -> u32 {
+    let n = (count as usize).min(GAME_MAX_INSTANCES);
+    unsafe {
+        for i in 0..n {
+            let ib = i * 8;
+            let mb = i * 16;
+            let tx = GAME_INST_INPUTS[ib];
+            let ty = GAME_INST_INPUTS[ib + 1];
+            let tz = GAME_INST_INPUTS[ib + 2];
+            let sx = GAME_INST_INPUTS[ib + 3];
+            let sy = GAME_INST_INPUTS[ib + 4];
+            let sz = GAME_INST_INPUTS[ib + 5];
+            let yaw = GAME_INST_INPUTS[ib + 6];
+            let (s, c) = fast_sincos(yaw);
+
+            GAME_INST_MAT4S[mb] = c * sx;
+            GAME_INST_MAT4S[mb + 1] = 0.0;
+            GAME_INST_MAT4S[mb + 2] = -s * sx;
+            GAME_INST_MAT4S[mb + 3] = 0.0;
+
+            GAME_INST_MAT4S[mb + 4] = 0.0;
+            GAME_INST_MAT4S[mb + 5] = sy;
+            GAME_INST_MAT4S[mb + 6] = 0.0;
+            GAME_INST_MAT4S[mb + 7] = 0.0;
+
+            GAME_INST_MAT4S[mb + 8] = s * sz;
+            GAME_INST_MAT4S[mb + 9] = 0.0;
+            GAME_INST_MAT4S[mb + 10] = c * sz;
+            GAME_INST_MAT4S[mb + 11] = 0.0;
+
+            GAME_INST_MAT4S[mb + 12] = tx;
+            GAME_INST_MAT4S[mb + 13] = ty;
+            GAME_INST_MAT4S[mb + 14] = tz;
+            GAME_INST_MAT4S[mb + 15] = 1.0;
+        }
+    }
+    n as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,6 +1339,42 @@ mod tests {
             assert!(GAME_BODIES[off_vx + 1] > 0.0);
             assert_eq!(GAME_PAIRS[0], 0);
             assert_eq!(GAME_PAIRS[1], 1);
+        }
+    }
+
+    #[test]
+    fn test_frustum_cull_and_instance_mat4_packer() {
+        unsafe {
+            // Plane 0..5: simple [-10..10]^3 box clip planes (nx*x + ny*y + nz*z + 10 >= 0)
+            let planes: [f32; 24] = [
+                1.0, 0.0, 0.0, 10.0,
+                -1.0, 0.0, 0.0, 10.0,
+                0.0, 1.0, 0.0, 10.0,
+                0.0, -1.0, 0.0, 10.0,
+                0.0, 0.0, 1.0, 10.0,
+                0.0, 0.0, -1.0, 10.0,
+            ];
+            GAME_FRUSTUM_PLANES.copy_from_slice(&planes);
+            // Box 0 inside (0,0,0), Box 1 outside (30,0,0), Box 2 touching edge (11,0,0) with hx=2
+            let boxes = [
+                0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0,
+                30.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+                11.0, 0.0, 0.0, 2.0, 1.0, 1.0,
+            ];
+            GAME_CULL_AABBS[..18].copy_from_slice(&boxes);
+            let vis = nex_game_cull_aabbs_frustum(3);
+            assert_eq!(vis, 2);
+            assert_eq!(GAME_CULL_VISIBLE[0], 0);
+            assert_eq!(GAME_CULL_VISIBLE[1], 2);
+
+            GAME_INST_INPUTS[..8].copy_from_slice(&[5.0, -2.0, 9.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
+            assert_eq!(nex_game_pack_instance_mat4s(1), 1);
+            assert!((GAME_INST_MAT4S[0] - 2.0).abs() < 0.001);
+            assert!((GAME_INST_MAT4S[5] - 3.0).abs() < 0.001);
+            assert!((GAME_INST_MAT4S[10] - 4.0).abs() < 0.001);
+            assert_eq!(GAME_INST_MAT4S[12], 5.0);
+            assert_eq!(GAME_INST_MAT4S[13], -2.0);
+            assert_eq!(GAME_INST_MAT4S[14], 9.0);
         }
     }
 }
