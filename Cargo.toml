@@ -7,6 +7,7 @@ members = [
   "crates/nexium_layout",
   "crates/nexium_text",
   "crates/nexium_input",
+  "crates/nexium_pak",
   "crates/nexium_cli",
   "crates/nexium_engine",
 ]

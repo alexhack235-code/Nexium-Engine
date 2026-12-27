@@ -15,3 +15,4 @@ nexium_pixel = { path = "../nexium_pixel" }
 nexium_layout = { path = "../nexium_layout" }
 nexium_text = { path = "../nexium_text" }
 nexium_input = { path = "../nexium_input" }
+nexium_pak = { path = "../nexium_pak" }

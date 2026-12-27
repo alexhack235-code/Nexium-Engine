@@ -12,6 +12,7 @@ dist-desktop/
 *.dylib
 *.a
 *.wasm
+!public/wasm/nexium_physics.wasm
 
 # Environment & secrets
 .env

@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 nexium_abi = { path = "../nexium_abi" }
 nexium_hal_gpu = { path = "../nexium_hal_gpu" }
+nexium_pak = { path = "../nexium_pak" }

@@ -5,17 +5,20 @@ use std::process::Command;
 
 use nexium_abi::{EngineManifestConfig, NEXIUM_ABI_VERSION};
 use nexium_hal_gpu::{GpuBackendKind, VSyncSignalKind};
+use nexium_pak::{PackOptions, pack_directory, read_manifest};
 
 fn print_help() {
     println!(
         "nexium CLI v{} (ABI 0x{:08x}) — Cross-Platform Pixel & Native App Toolchain\n\n\
          USAGE:\n  nexium <command> [options]\n\n\
          COMMANDS:\n  \
-           doctor                      Verify Rust, NDK/SDK, MSVC/Xcode, and GPU loaders\n  \
-           create <name> [--hybrid]    Scaffold a new Nexium Pixel (or Hybrid) app\n  \
-           run [--release]             Build and launch app configured by nexium.toml\n  \
-           build <target> [--release]  Build for android | ios | windows | linux\n  \
-           help                        Show this help message",
+           doctor                         Verify Rust, NDK/SDK, MSVC/Xcode, and GPU loaders\n  \
+           create <name> [--hybrid]       Scaffold a new Nexium Pixel (or Hybrid) app\n  \
+           pack <dir> <out.nxpak> [--raw] Compress game/app assets into a range-indexed .nxpak\n  \
+           pak-info <file.nxpak>          Inspect entries, compression ratios, and hashes in .nxpak\n  \
+           run [--release]                Build and launch app configured by nexium.toml\n  \
+           build <target> [--release]     Build for android | ios | windows | linux\n  \
+           help                           Show this help message",
         env!("CARGO_PKG_VERSION"),
         NEXIUM_ABI_VERSION
     );
@@ -252,6 +255,76 @@ fn main() {
                 println!("[nexium] Building '{}' for {} (release={})", cfg.app_name, target, release);
             }
             run_target_build(target, release)
+        }
+        "pack" => {
+            let Some(src_dir) = args.get(2) else {
+                eprintln!("Usage: nexium pack <assets_dir> <out.nxpak> [--raw]");
+                std::process::exit(1);
+            };
+            let out_arg = args
+                .get(3)
+                .filter(|s| !s.starts_with("--"))
+                .map(|s| s.as_str())
+                .unwrap_or("dist/game.nxpak");
+            let force_raw = args.iter().any(|a| a == "--raw");
+            match pack_directory(
+                &PathBuf::from(src_dir),
+                &PathBuf::from(out_arg),
+                PackOptions { force_raw, min_savings_pct: 5 },
+            ) {
+                Ok(rep) => {
+                    let ratio = if rep.total_raw_bytes > 0 {
+                        (rep.total_packed_bytes as f64 / rep.total_raw_bytes as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    println!(
+                        "[nexium pack] Packed {} files ({} lz4, {} raw): {} -> {} bytes ({:.1}% of raw) -> {}",
+                        rep.entry_count,
+                        rep.compressed_count,
+                        rep.raw_stored_count,
+                        rep.total_raw_bytes,
+                        rep.total_packed_bytes,
+                        ratio,
+                        rep.out_path.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("[nexium pack] Failed: {}", e);
+                    1
+                }
+            }
+        }
+        "pak-info" => {
+            let Some(pak_arg) = args.get(2) else {
+                eprintln!("Usage: nexium pak-info <file.nxpak>");
+                std::process::exit(1);
+            };
+            match read_manifest(&PathBuf::from(pak_arg)) {
+                Ok(m) => {
+                    println!(
+                        "NXPK v{} | {} entries | tocOffset={} | tocLen={}",
+                        m.version, m.entries.len(), m.toc_offset, m.toc_len
+                    );
+                    for e in &m.entries {
+                        println!(
+                            "  [{:<3}] {:>9} -> {:>9} B  @{:<9}  sha256:{}..  {}",
+                            e.codec.name(),
+                            e.raw_size,
+                            e.packed_size,
+                            e.data_offset,
+                            nexium_pak::hex_prefix(&e.sha256_raw, 6),
+                            e.path
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("[nexium pak-info] Failed: {}", e);
+                    1
+                }
+            }
         }
         other => {
             eprintln!("Unknown command '{}'", other);

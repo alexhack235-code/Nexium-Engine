@@ -14,6 +14,7 @@ dependencies = [
  "nexium_hal_gpu",
  "nexium_input",
  "nexium_layout",
+ "nexium_pak",
  "nexium_pixel",
  "nexium_text",
 ]
@@ -38,6 +39,10 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "nexium_abi",
 ]
+
+[[package]]
+name = "nexium_pak"
+version = "1.0.0"
 
 [[package]]
 name = "nexium_pixel"

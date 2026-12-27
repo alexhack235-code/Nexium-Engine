@@ -59,7 +59,7 @@ fn to_ascii_lower(b: u8) -> u8 {
 /// ABI version tag so JS/telemetry can confirm live Rust WASM execution.
 #[no_mangle]
 pub extern "C" fn nex_physics_abi_version() -> u32 {
-    104
+    105
 }
 
 #[no_mangle]
@@ -752,6 +752,320 @@ pub extern "C" fn compute_virtual_slice_px(
     end.saturating_sub(start)
 }
 
+// ============================================================================
+// 5. WEB-GAME ACCELERATOR: ZERO-GC LZ4 BLOCK DECODER & SOA SPATIAL PHYSICS
+//    Stored strictly in static .bss -> 0 extra bytes in .wasm binary on disk.
+// ============================================================================
+const GAME_LZ4_SRC_CAP: usize = 2 * 1024 * 1024;
+const GAME_LZ4_DST_CAP: usize = 4 * 1024 * 1024;
+static mut GAME_LZ4_SRC: [u8; GAME_LZ4_SRC_CAP] = [0u8; GAME_LZ4_SRC_CAP];
+static mut GAME_LZ4_DST: [u8; GAME_LZ4_DST_CAP] = [0u8; GAME_LZ4_DST_CAP];
+
+const GAME_MAX_BODIES: usize = 2048;
+const GAME_BODY_STRIDE: usize = 6; // x, y, vx, vy, radius, inv_mass
+const GAME_MAX_PAIRS: usize = 4096;
+const GAME_GRID_CELLS: usize = 4096;
+const INVALID_BODY: i16 = -1;
+
+// SoA flat float buffer: [x..2048 | y..2048 | vx..2048 | vy..2048 | r..2048 | inv_mass..2048]
+static mut GAME_BODIES: [f32; GAME_MAX_BODIES * GAME_BODY_STRIDE] = [0.0; GAME_MAX_BODIES * GAME_BODY_STRIDE];
+static mut GAME_GRID_HEAD: [i16; GAME_GRID_CELLS] = [INVALID_BODY; GAME_GRID_CELLS];
+static mut GAME_GRID_NEXT: [i16; GAME_MAX_BODIES] = [INVALID_BODY; GAME_MAX_BODIES];
+static mut GAME_PAIRS: [u32; GAME_MAX_PAIRS * 2] = [0u32; GAME_MAX_PAIRS * 2];
+
+#[inline(always)]
+fn fast_sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = f32::from_bits(0x1fbd_1df5 + (x.to_bits() >> 1));
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    0.5 * (g + x / g)
+}
+
+#[no_mangle]
+pub extern "C" fn nex_lz4_src_ptr() -> *mut u8 {
+    (&raw mut GAME_LZ4_SRC).cast::<u8>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_lz4_src_cap() -> u32 {
+    GAME_LZ4_SRC_CAP as u32
+}
+
+#[no_mangle]
+pub extern "C" fn nex_lz4_dst_ptr() -> *mut u8 {
+    (&raw mut GAME_LZ4_DST).cast::<u8>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_lz4_dst_cap() -> u32 {
+    GAME_LZ4_DST_CAP as u32
+}
+
+/// Zero-GC LZ4 block decompressor operating directly on static WASM buffers.
+/// Returns `expected_raw_len` on success, or negative error code on malformed/overflow input.
+#[no_mangle]
+pub extern "C" fn nex_lz4_decompress_block(src_len: u32, expected_raw_len: u32) -> i32 {
+    let slen = src_len as usize;
+    let raw_len = expected_raw_len as usize;
+    if slen > GAME_LZ4_SRC_CAP || raw_len > GAME_LZ4_DST_CAP {
+        return -1;
+    }
+    if raw_len == 0 {
+        return 0;
+    }
+    if slen == 0 {
+        return -2;
+    }
+
+    unsafe {
+        let mut ip = 0usize;
+        let mut op = 0usize;
+
+        while ip < slen {
+            let token = GAME_LZ4_SRC[ip];
+            ip += 1;
+
+            let mut lit_len = (token >> 4) as usize;
+            if lit_len == 15 {
+                loop {
+                    if ip >= slen {
+                        return -3;
+                    }
+                    let b = GAME_LZ4_SRC[ip] as usize;
+                    ip += 1;
+                    lit_len = lit_len.saturating_add(b);
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+
+            if ip.saturating_add(lit_len) > slen || op.saturating_add(lit_len) > raw_len {
+                return -4;
+            }
+            let mut k = 0usize;
+            while k < lit_len {
+                GAME_LZ4_DST[op + k] = GAME_LZ4_SRC[ip + k];
+                k += 1;
+            }
+            ip += lit_len;
+            op += lit_len;
+
+            if ip == slen {
+                break;
+            }
+            if ip + 2 > slen {
+                return -5;
+            }
+            let offset = (GAME_LZ4_SRC[ip] as usize) | ((GAME_LZ4_SRC[ip + 1] as usize) << 8);
+            ip += 2;
+            if offset == 0 || offset > op {
+                return -6;
+            }
+
+            let mut match_len = ((token & 0x0f) as usize) + 4;
+            if (token & 0x0f) == 15 {
+                loop {
+                    if ip >= slen {
+                        return -7;
+                    }
+                    let b = GAME_LZ4_SRC[ip] as usize;
+                    ip += 1;
+                    match_len = match_len.saturating_add(b);
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+
+            if op.saturating_add(match_len) > raw_len {
+                return -8;
+            }
+            let mut m = 0usize;
+            while m < match_len {
+                GAME_LZ4_DST[op] = GAME_LZ4_DST[op - offset];
+                op += 1;
+                m += 1;
+            }
+        }
+
+        if op != raw_len {
+            return -9;
+        }
+        op as i32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_bodies_ptr() -> *mut f32 {
+    (&raw mut GAME_BODIES).cast::<f32>()
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_max_bodies() -> u32 {
+    GAME_MAX_BODIES as u32
+}
+
+#[no_mangle]
+pub extern "C" fn nex_game_pairs_ptr() -> *mut u32 {
+    (&raw mut GAME_PAIRS).cast::<u32>()
+}
+
+#[inline(always)]
+fn grid_hash(gx: i32, gy: i32) -> usize {
+    let h = ((gx as u32).wrapping_mul(73856093)) ^ ((gy as u32).wrapping_mul(19349663));
+    (h as usize) & (GAME_GRID_CELLS - 1)
+}
+
+/// Steps up to 2,048 dynamic game bodies in SoA layout, resolves spatial-hash circle collisions
+/// with restitution, enforces world boundaries, and writes colliding `(i, j)` pairs into `GAME_PAIRS`.
+/// Returns total collision pairs detected this step.
+#[no_mangle]
+pub extern "C" fn nex_game_step_and_collide(
+    body_count: u32,
+    dt_sec: f32,
+    world_w: f32,
+    world_h: f32,
+    gravity_y: f32,
+    restitution: f32,
+    drag: f32,
+) -> u32 {
+    let n = (body_count as usize).min(GAME_MAX_BODIES);
+    if n == 0 {
+        return 0;
+    }
+    let dt = clamp_f32(dt_sec, 0.0005, 0.05);
+    let damp = clamp_f32(1.0 - drag * dt, 0.85, 1.0);
+    let e = clamp_f32(restitution, 0.0, 1.0);
+    let w = if world_w > 16.0 { world_w } else { 16.0 };
+    let h = if world_h > 16.0 { world_h } else { 16.0 };
+
+    let off_x = 0usize;
+    let off_y = GAME_MAX_BODIES;
+    let off_vx = GAME_MAX_BODIES * 2;
+    let off_vy = GAME_MAX_BODIES * 3;
+    let off_r = GAME_MAX_BODIES * 4;
+    let off_im = GAME_MAX_BODIES * 5;
+
+    unsafe {
+        let mut max_r = 16.0f32;
+        for i in 0..n {
+            let im = GAME_BODIES[off_im + i];
+            let r = GAME_BODIES[off_r + i].max(1.0);
+            if r > max_r {
+                max_r = r;
+            }
+            if im <= 0.0 {
+                continue;
+            }
+            let mut vx = GAME_BODIES[off_vx + i] * damp;
+            let mut vy = (GAME_BODIES[off_vy + i] + gravity_y * dt) * damp;
+            let mut x = GAME_BODIES[off_x + i] + vx * dt;
+            let mut y = GAME_BODIES[off_y + i] + vy * dt;
+
+            if x - r < 0.0 {
+                x = r;
+                if vx < 0.0 { vx = -vx * e; }
+            } else if x + r > w {
+                x = w - r;
+                if vx > 0.0 { vx = -vx * e; }
+            }
+            if y - r < 0.0 {
+                y = r;
+                if vy < 0.0 { vy = -vy * e; }
+            } else if y + r > h {
+                y = h - r;
+                if vy > 0.0 { vy = -vy * e; }
+            }
+
+            GAME_BODIES[off_x + i] = x;
+            GAME_BODIES[off_y + i] = y;
+            GAME_BODIES[off_vx + i] = vx;
+            GAME_BODIES[off_vy + i] = vy;
+        }
+
+        for cell in 0..GAME_GRID_CELLS {
+            GAME_GRID_HEAD[cell] = INVALID_BODY;
+        }
+        let cell_sz = (max_r * 2.25).max(8.0);
+        let inv_cell = 1.0 / cell_sz;
+
+        for i in 0..n {
+            let gx = (GAME_BODIES[off_x + i] * inv_cell) as i32;
+            let gy = (GAME_BODIES[off_y + i] * inv_cell) as i32;
+            let bucket = grid_hash(gx, gy);
+            GAME_GRID_NEXT[i] = GAME_GRID_HEAD[bucket];
+            GAME_GRID_HEAD[bucket] = i as i16;
+        }
+
+        let mut pair_count = 0usize;
+        for i in 0..n {
+            let xi = GAME_BODIES[off_x + i];
+            let yi = GAME_BODIES[off_y + i];
+            let ri = GAME_BODIES[off_r + i].max(1.0);
+            let im_i = GAME_BODIES[off_im + i];
+            let gx0 = (xi * inv_cell) as i32;
+            let gy0 = (yi * inv_cell) as i32;
+
+            for dy_cell in -1..=1 {
+                for dx_cell in -1..=1 {
+                    let bucket = grid_hash(gx0 + dx_cell, gy0 + dy_cell);
+                    let mut cur = GAME_GRID_HEAD[bucket];
+                    while cur != INVALID_BODY {
+                        let j = cur as usize;
+                        cur = GAME_GRID_NEXT[j];
+                        if j <= i {
+                            continue;
+                        }
+                        let im_j = GAME_BODIES[off_im + j];
+                        if im_i <= 0.0 && im_j <= 0.0 {
+                            continue;
+                        }
+                        let dx = GAME_BODIES[off_x + j] - xi;
+                        let dy = GAME_BODIES[off_y + j] - yi;
+                        let min_d = ri + GAME_BODIES[off_r + j].max(1.0);
+                        let d2 = dx * dx + dy * dy;
+                        if d2 >= min_d * min_d {
+                            continue;
+                        }
+                        let d = fast_sqrt_f32(d2);
+                        let (nx, ny) = if d > 0.0001 { (dx / d, dy / d) } else { (1.0, 0.0) };
+                        let overlap = min_d - d;
+                        let inv_sum = im_i + im_j;
+                        if inv_sum > 0.0 {
+                            let corr = overlap / inv_sum;
+                            GAME_BODIES[off_x + i] -= nx * corr * im_i;
+                            GAME_BODIES[off_y + i] -= ny * corr * im_i;
+                            GAME_BODIES[off_x + j] += nx * corr * im_j;
+                            GAME_BODIES[off_y + j] += ny * corr * im_j;
+
+                            let rvx = GAME_BODIES[off_vx + j] - GAME_BODIES[off_vx + i];
+                            let rvy = GAME_BODIES[off_vy + j] - GAME_BODIES[off_vy + i];
+                            let vn = rvx * nx + rvy * ny;
+                            if vn < 0.0 {
+                                let imp = -(1.0 + e) * vn / inv_sum;
+                                GAME_BODIES[off_vx + i] -= imp * im_i * nx;
+                                GAME_BODIES[off_vy + i] -= imp * im_i * ny;
+                                GAME_BODIES[off_vx + j] += imp * im_j * nx;
+                                GAME_BODIES[off_vy + j] += imp * im_j * ny;
+                            }
+                        }
+                        if pair_count < GAME_MAX_PAIRS {
+                            GAME_PAIRS[pair_count * 2] = i as u32;
+                            GAME_PAIRS[pair_count * 2 + 1] = j as u32;
+                            pair_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        pair_count as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +1150,54 @@ mod tests {
         assert_eq!(out[3], (120 - 24) * 74);
         assert!(step_scroll_inertial_frame(12.0, 0.016, 4.0) < 12.0);
         assert_eq!(step_scroll_inertial_frame(0.01, 0.016, 4.0), 0.0);
+    }
+
+    #[test]
+    fn test_game_lz4_decoder_and_corrupt_guard() {
+        // Compress "ABCDABCDABCDABCD" (lit 4 "ABCD" + match offset 4 len 12 => token 0x48)
+        let compressed = [0x48u8, b'A', b'B', b'C', b'D', 0x04, 0x00];
+        unsafe {
+            GAME_LZ4_SRC[..compressed.len()].copy_from_slice(&compressed);
+        }
+        let n = nex_lz4_decompress_block(compressed.len() as u32, 16);
+        assert_eq!(n, 16);
+        let decoded = unsafe { &GAME_LZ4_DST[..16] };
+        assert_eq!(decoded, b"ABCDABCDABCDABCD");
+        assert!(nex_lz4_decompress_block(compressed.len() as u32, 18) < 0);
+        assert!(nex_lz4_decompress_block(0, 10) < 0);
+    }
+
+    #[test]
+    fn test_game_soa_step_and_spatial_collision() {
+        let off_x = 0;
+        let off_y = GAME_MAX_BODIES;
+        let off_vx = GAME_MAX_BODIES * 2;
+        let off_vy = GAME_MAX_BODIES * 3;
+        let off_r = GAME_MAX_BODIES * 4;
+        let off_im = GAME_MAX_BODIES * 5;
+        unsafe {
+            // Body 0 moving right into Body 1 moving left
+            GAME_BODIES[off_x + 0] = 100.0;
+            GAME_BODIES[off_y + 0] = 100.0;
+            GAME_BODIES[off_vx + 0] = 120.0;
+            GAME_BODIES[off_vy + 0] = 0.0;
+            GAME_BODIES[off_r + 0] = 16.0;
+            GAME_BODIES[off_im + 0] = 1.0;
+
+            GAME_BODIES[off_x + 1] = 126.0;
+            GAME_BODIES[off_y + 1] = 100.0;
+            GAME_BODIES[off_vx + 1] = -120.0;
+            GAME_BODIES[off_vy + 1] = 0.0;
+            GAME_BODIES[off_r + 1] = 16.0;
+            GAME_BODIES[off_im + 1] = 1.0;
+        }
+        let pairs = nex_game_step_and_collide(2, 1.0 / 60.0, 800.0, 600.0, 0.0, 1.0, 0.0);
+        assert_eq!(pairs, 1);
+        unsafe {
+            assert!(GAME_BODIES[off_vx + 0] < 0.0);
+            assert!(GAME_BODIES[off_vx + 1] > 0.0);
+            assert_eq!(GAME_PAIRS[0], 0);
+            assert_eq!(GAME_PAIRS[1], 1);
+        }
     }
 }

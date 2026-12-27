@@ -1,13 +1,13 @@
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::{abi, crypto, hal_gpu, journal, power, sticker_trie};
+use crate::{abi, crypto, hal_gpu, journal, pak, power, sticker_trie};
 
 fn ct_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -142,9 +142,53 @@ pub fn mime_for_path(p: &Path) -> &'static str {
         "woff2" => "font/woff2",
         "mp3" => "audio/mpeg",
         "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
         "mp4" => "video/mp4",
+        "ktx2" => "image/ktx2",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "glsl" | "wgsl" | "vert" | "frag" => "text/plain; charset=utf-8",
+        "nxpak" | "bin" => "application/octet-stream",
         _ => "application/octet-stream",
     }
+}
+
+pub fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let val = range_hdr.trim().strip_prefix("bytes=")?;
+    let spec = val.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix = end_s.trim().parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start = start_s.trim().parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total_len - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn pak_cache_path(vault_dir: &str, rel_pak: &str, entry_path: &str, sha256_raw: &[u8; 32]) -> PathBuf {
+    let key = format!("{}:{}:{}", rel_pak, entry_path, pak::hex_prefix(sha256_raw, 16));
+    let digest = pak::sha256_bytes(key.as_bytes());
+    Path::new(vault_dir)
+        .join("pak_cache")
+        .join(format!("{}.bin", pak::hex_prefix(&digest, 16)))
 }
 
 pub fn sanitize_rel_path(url_path: &str) -> Option<PathBuf> {
@@ -317,14 +361,14 @@ fn send_response(
 ) {
     let cors_hdr = if let Some(origin) = cors_origin {
         format!(
-            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Nex-Native-Token\r\nVary: Origin\r\n",
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Nex-Native-Token\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nVary: Origin\r\n",
             origin
         )
     } else {
         "Vary: Origin\r\n".to_string()
     };
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len(),
@@ -332,6 +376,36 @@ fn send_response(
     );
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
+}
+
+fn send_range_response(
+    stream: &mut TcpStream,
+    content_type: &str,
+    slice: &[u8],
+    start: u64,
+    end: u64,
+    total_len: u64,
+    cors_origin: Option<&str>,
+) {
+    let cors_hdr = if let Some(origin) = cors_origin {
+        format!(
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, X-Nex-Native-Token\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nVary: Origin\r\n",
+            origin
+        )
+    } else {
+        "Vary: Origin\r\n".to_string()
+    };
+    let hdr = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\n{}X-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        content_type,
+        slice.len(),
+        start,
+        end,
+        total_len,
+        cors_hdr
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(slice);
 }
 
 pub fn handle_native_api(
@@ -544,6 +618,41 @@ pub fn handle_native_api(
                 ),
             )
         }
+        "/__nex_native/game-governor" => {
+            let cpu = bridge.query_cpu_profile();
+            let pwr = bridge.query_power_status();
+            let decision = power::evaluate_policy(pwr.charging, pwr.battery_pct, pwr.temp_deci_c);
+            let dpr_scale = match decision.thermal_state {
+                "hot" => 0.72,
+                "warm" => 0.85,
+                _ => {
+                    if cpu.recommended_low_end {
+                        0.85
+                    } else {
+                        1.0
+                    }
+                }
+            };
+            let backend = hal_gpu::GpuBackendKind::default_for_host().name();
+            let vsync = hal_gpu::VSyncSignalKind::default_for_host().name();
+            (
+                "200 OK",
+                format!(
+                    "{{\"thermalState\":\"{}\",\"coolChargeMode\":{},\"throttleHeavyMedia\":{},\"recommendedFpsCap\":{},\"recommendedDprScale\":{:.2},\"tier\":\"{}\",\"recommendedLowEnd\":{},\"cpuCores\":{},\"availRamMb\":{},\"gpuBackend\":\"{}\",\"vsyncSignal\":\"{}\"}}",
+                    decision.thermal_state,
+                    decision.cool_charge_mode,
+                    decision.throttle_heavy_media,
+                    decision.recommended_fps_cap,
+                    dpr_scale,
+                    cpu.tier,
+                    cpu.recommended_low_end,
+                    cpu.cpu_cores,
+                    cpu.avail_ram_mb,
+                    backend,
+                    vsync
+                ),
+            )
+        }
         _ => ("404 Not Found", "{\"error\":\"Unknown native endpoint\"}".to_string()),
     }
 }
@@ -592,6 +701,7 @@ fn handle_client(
     let mut content_len = 0usize;
     let mut req_origin: Option<String> = None;
     let mut req_token: Option<String> = None;
+    let mut req_range: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
@@ -600,6 +710,8 @@ fn handle_client(
                 req_origin = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("X-Nex-Native-Token") {
                 req_token = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("Range") {
+                req_range = Some(v.trim().to_string());
             }
         }
     }
@@ -649,6 +761,113 @@ fn handle_client(
             return;
         }
         let body_str = String::from_utf8_lossy(&body_bytes);
+        if path_only == "/__nex_native/pak/manifest" {
+            let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
+                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin);
+                return;
+            };
+            let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
+                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin);
+                return;
+            };
+            let disk_pak = dist_dir.join(rel_pak);
+            match pak::read_manifest(&disk_pak) {
+                Ok(m) => {
+                    let json = pak::manifest_to_json(&m);
+                    send_response(&mut stream, "200 OK", "application/json; charset=utf-8", json.as_bytes(), allowed_origin);
+                }
+                Err(e) => {
+                    let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                    send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
+                }
+            }
+            return;
+        }
+        if path_only == "/__nex_native/pak/warm" || path_only == "/__nex_native/pak/read" {
+            let Some(pak_rel_str) = extract_json_str(&body_str, "pakRelPath") else {
+                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing pakRelPath\"}", allowed_origin);
+                return;
+            };
+            let Some(rel_pak) = sanitize_rel_path(&pak_rel_str) else {
+                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid pakRelPath\"}", allowed_origin);
+                return;
+            };
+            let disk_pak = dist_dir.join(&rel_pak);
+            if path_only == "/__nex_native/pak/warm" {
+                match pak::read_manifest(&disk_pak) {
+                    Ok(m) => {
+                        let mut warmed = 0usize;
+                        let mut raw_total = 0u64;
+                        let mut packed_total = 0u64;
+                        for entry in &m.entries {
+                            raw_total += entry.raw_size;
+                            packed_total += entry.packed_size;
+                            let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &entry.path, &entry.sha256_raw);
+                            if !cache_fp.exists() {
+                                if let Ok(raw) = pak::read_entry_bytes(&disk_pak, &entry.path) {
+                                    if let Some(par) = cache_fp.parent() {
+                                        let _ = fs::create_dir_all(par);
+                                    }
+                                    if fs::write(&cache_fp, &raw).is_ok() {
+                                        warmed += 1;
+                                    }
+                                }
+                            } else {
+                                warmed += 1;
+                            }
+                        }
+                        let resp = format!("{{\"ok\":true,\"entries\":{},\"warmed\":{},\"rawBytes\":{},\"packedBytes\":{}}}", m.entries.len(), warmed, raw_total, packed_total);
+                        send_response(&mut stream, "200 OK", "application/json; charset=utf-8", resp.as_bytes(), allowed_origin);
+                    }
+                    Err(e) => {
+                        let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                        send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
+                    }
+                }
+                return;
+            }
+
+            let Some(entry_name) = extract_json_str(&body_str, "entry") else {
+                send_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", b"{\"error\":\"Missing entry\"}", allowed_origin);
+                return;
+            };
+            let manifest_res = pak::read_manifest(&disk_pak);
+            let Ok(m) = manifest_res else {
+                send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Archive not found\"}", allowed_origin);
+                return;
+            };
+            let Some(norm_entry) = pak::normalize_pak_entry_path(&entry_name) else {
+                send_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", b"{\"error\":\"Invalid entry path\"}", allowed_origin);
+                return;
+            };
+            let Some(meta) = m.entries.iter().find(|e| e.path == norm_entry) else {
+                send_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", b"{\"error\":\"Entry not found\"}", allowed_origin);
+                return;
+            };
+            let cache_fp = pak_cache_path(vault_dir, &pak_rel_str, &meta.path, &meta.sha256_raw);
+            let payload_res = if cache_fp.exists() {
+                fs::read(&cache_fp).map_err(|e| e.to_string())
+            } else {
+                pak::read_entry_bytes(&disk_pak, &meta.path).map(|raw| {
+                    if let Some(par) = cache_fp.parent() {
+                        let _ = fs::create_dir_all(par);
+                    }
+                    let _ = fs::write(&cache_fp, &raw);
+                    raw
+                })
+            };
+            match payload_res {
+                Ok(raw) => {
+                    let mime = mime_for_path(Path::new(&meta.path));
+                    send_response(&mut stream, "200 OK", mime, &raw, allowed_origin);
+                }
+                Err(e) => {
+                    let err_json = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                    send_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", err_json.as_bytes(), allowed_origin);
+                }
+            }
+            return;
+        }
         let (status, resp_json) = handle_native_api(
             bridge,
             path_only,
@@ -683,9 +902,31 @@ fn handle_client(
         }
     }
 
+    let mime = mime_for_path(&target);
+    if !mime.starts_with("text/html") {
+        if let Some(range_hdr) = req_range.as_deref() {
+            if let Ok(mut f) = fs::File::open(&target) {
+                if let Ok(meta) = f.metadata() {
+                    let total_len = meta.len();
+                    if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
+                        let slice_len = (end - start + 1).min(8 * 1024 * 1024) as usize;
+                        let clamped_end = start + (slice_len as u64) - 1;
+                        let mut slice = vec![0u8; slice_len];
+                        if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut slice).is_ok() {
+                            send_range_response(&mut stream, mime, &slice, start, clamped_end, total_len, allowed_origin);
+                            return;
+                        }
+                    } else {
+                        send_response(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Invalid Range", allowed_origin);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     match fs::read(&target) {
         Ok(bytes) => {
-            let mime = mime_for_path(&target);
             let payload = if mime.starts_with("text/html") {
                 inject_token_meta(&bytes, native_token)
             } else {

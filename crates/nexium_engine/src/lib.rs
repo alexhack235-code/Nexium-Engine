@@ -4,6 +4,7 @@ pub use nexium_input as input;
 pub use nexium_layout as layout;
 pub use nexium_pixel as pixel;
 pub use nexium_text as text;
+pub use nexium_pak as pak;
 
 pub mod crypto;
 pub mod desktop_host;

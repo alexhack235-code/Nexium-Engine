@@ -1,0 +1,7 @@
+[package]
+name = "nexium_pak"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-dependency .nxpak asset compressor, range-indexed pack builder, and pure-Rust LZ4 codec for heavy web games"
+
+[dependencies]
