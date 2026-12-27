@@ -1,0 +1,28 @@
+# Rust build artifacts & debug symbols
+**/target/
+*.pdb
+*.lib
+backend/rust_core/.win_libs/
+
+# Desktop / native build outputs
+dist-desktop/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.wasm
+
+# Environment & secrets
+.env
+.env*
+NEXCHAT_API_KEYS_FOR_DEVELOPER.txt
+email-config.json
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+__pycache__/
